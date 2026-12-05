@@ -1,7 +1,9 @@
 """Exercise the workbench through HTTP over a real WAL ledger and content-addressed blobs."""
 
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
+from importlib.resources import files
 from pathlib import Path
 
 import pytest
@@ -898,3 +900,20 @@ def test_cli_ui_defaults_and_explicit_browser_open(tmp_path, monkeypatch):
     args = ["ui", "--host", "localhost", "--port", "9001", "--store-dir", str(tmp_path), "--open"]
     assert runner.invoke(cli, args).exit_code == 0
     assert calls[-1] == ("localhost", 9001, str(tmp_path)) and opened == ["http://localhost:9001"]
+
+
+def test_packaged_workbench_serves_compiled_entry_and_assets(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))  # Installed users need only the Python server.
+    static = files("agenteval.ui").joinpath("static")
+    with TestClient(create_ui_app(tmp_path / "ledger")) as client:
+        index = client.get("/")
+        assert index.status_code == 200 and index.content == static.joinpath("index.html").read_bytes()
+        assert 'id="root"' in index.text
+        assets = re.findall(r'(?:src|href)="(/assets/[^"]+)"', index.text)
+        assert {Path(asset).suffix for asset in assets} >= {".js", ".css"}
+        for asset in assets:
+            response = client.get(asset)
+            assert response.status_code == 200 and response.content
+            assert response.content == static.joinpath(asset.lstrip("/")).read_bytes()
+            mime = response.headers["content-type"]
+            assert ("javascript" if asset.endswith(".js") else "text/css") in mime

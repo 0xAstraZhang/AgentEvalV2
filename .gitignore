@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+
+# Local AgentEval runtime data
+.agenteval/
+*.db
+*.db-shm
+*.db-wal
+
+# Frontend dev artifacts (compiled output in src/agenteval/ui/static/ IS tracked)
+web/node_modules/
+web/.vite/
+
+# Worktrees & OS clutter
+.agents/worktrees/
+.DS_Store
+.env
+.env.*

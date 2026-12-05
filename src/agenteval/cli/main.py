@@ -70,5 +70,117 @@ def ingest(
     click.echo(json.dumps(counts) if as_json else " ".join(f"{k}={v}" for k, v in counts.items()))
 
 
+@cli.command()
+@click.option("--upstream", required=True)
+@click.option("--host", default="127.0.0.1", show_default=True)
+@click.option("--port", type=click.IntRange(1, 65535), default=8787, show_default=True)
+@click.option("--run-id")
+@click.option("--output", type=click.Path(dir_okay=False, path_type=Path))
+@click.option("--store-dir", type=click.Path(file_okay=False, path_type=Path))
+@click.option("--provider", type=click.Choice(["auto", "openai", "anthropic"]), default="auto")
+@click.option("--default-trial-id")
+@click.option("--redact-pattern", multiple=True)
+@click.option(
+    "--no-default-redaction",
+    is_flag=True,
+    help="Disable built-in text patterns. Credential headers are always masked.",
+)
+@click.option("--allow-upstream-header", is_flag=True)
+def proxy(
+    upstream,
+    host,
+    port,
+    run_id,
+    output,
+    store_dir,
+    provider,
+    default_trial_id,
+    redact_pattern,
+    no_default_redaction,
+    allow_upstream_header,
+):
+    """Proxy provider HTTP requests and capture model spans."""
+    import uvicorn
+
+    from agenteval.proxy import ProxyConfig, create_proxy_app
+
+    try:
+        config = ProxyConfig(
+            upstream=upstream,
+            output_path=output,
+            store_dir=store_dir,
+            provider=provider,
+            default_trial_id=default_trial_id,
+            allow_upstream_header=allow_upstream_header,
+            redactor=Redactor(
+                RedactionConfig(
+                    custom_patterns=list(redact_pattern),
+                    use_default_patterns=not no_default_redaction,
+                )
+            ),
+            **({"run_id": run_id} if run_id is not None else {}),
+        )
+    except (ValueError, re.error) as exc:
+        raise click.BadParameter(str(exc)) from exc
+    uvicorn.run(create_proxy_app(config), host=host, port=port)
+
+
+@cli.command("verify-adapter")
+@click.option("--trace", type=click.Path(path_type=Path))
+@click.option("--adapter-cmd")
+@click.option("--trace-out", type=click.Path(path_type=Path))
+@click.option(
+    "--timeout", type=click.FloatRange(min=0, min_open=True), default=60, show_default=True
+)
+@click.option("--sut-repo", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option("--allowed-path", multiple=True, default=("eval_adapter/",), show_default=True)
+@click.option("--json", "as_json", is_flag=True)
+def verify_adapter_command(trace, adapter_cmd, trace_out, timeout, sut_repo, allowed_path, as_json):
+    """Audit an existing trace or execute an external adapter probe."""
+    from agenteval.onboarding import verify_adapter
+
+    try:
+        report = verify_adapter(
+            trace,
+            adapter_cmd=adapter_cmd,
+            trace_out=trace_out,
+            timeout=timeout,
+            sut_repo=sut_repo,
+            allowed_paths=allowed_path,
+        )
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
+    click.echo(report.to_json() if as_json else report.format_text())
+    if not report.passed:
+        raise click.exceptions.Exit(1)
+
+
+@cli.group()
+def onboarding():
+    """Scaffold an external adapter and read the builder guide."""
+
+
+@onboarding.command("show-skill")
+def show_skill():
+    """Print the bundled builder guide."""
+    from agenteval.onboarding import get_onboarding_skill_text
+
+    click.echo(get_onboarding_skill_text(), nl=False)
+
+
+@onboarding.command("init")
+@click.option("--template", required=True, type=click.Choice(["A", "B", "C"]))
+@click.option("--out", required=True, type=click.Path(file_okay=False, path_type=Path))
+def init_template(template, out):
+    """Copy the selected external adapter into OUT."""
+    from agenteval.onboarding import copy_template
+
+    try:
+        for path in copy_template(template, out):
+            click.echo(path)
+    except OSError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
 if __name__ == "__main__":
     cli()

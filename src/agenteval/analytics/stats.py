@@ -149,8 +149,9 @@ def summarize_run(store: AgentEvalStore, run_id: str, *, top_errors: int = 8) ->
             """
         SELECT COUNT(*) grades_count, SUM(judge_input_tokens) judge_input_tokens,
             SUM(judge_output_tokens) judge_output_tokens, SUM(judge_cost_usd) judge_cost_usd,
+            SUM(judge_duration_ms) judge_duration_ms,
             COUNT(judge_input_tokens) input_observed, COUNT(judge_output_tokens) output_observed,
-            COUNT(judge_cost_usd) cost_observed FROM grades WHERE run_id=?
+            COUNT(judge_cost_usd) cost_observed FROM grades WHERE run_id=? AND grader_type='llm_judge'
     """,
             (run_id,),
         ).fetchone()

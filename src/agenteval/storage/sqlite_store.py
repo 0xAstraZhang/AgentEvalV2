@@ -693,6 +693,54 @@ class AgentEvalStore:
     def list_runs(self) -> list[dict]:
         return self._rows("SELECT * FROM runs ORDER BY run_id")
 
+    def start_run(self, record: RunMetaRecord) -> None:
+        redactor = Redactor()
+        with self.db:
+            if self.get_run(record.run_id) is None:
+                self._ingest_record(record, record.run_id, None, redactor)
+
+    def save_attempt(
+        self,
+        start: TrialStartRecord,
+        records: Sequence[SpanRecord | BlobRecord | GradeRecord],
+        end: TrialEndRecord,
+    ) -> None:
+        """Atomically replace an attempt, including its FTS index and derived totals."""
+        run, trial = start.run_id, start.trial_id
+        key = (run, trial)
+        redactor = Redactor()
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute(
+                "DELETE FROM spans_fts WHERE rowid IN "
+                "(SELECT rowid FROM spans WHERE run_id=? AND trial_id=?)",
+                key,
+            )
+            # Foreign keys protect evidence referenced by annotations and calibrated grades.
+            for table in ("spans", "grades", "ingest_diagnostics"):
+                self.db.execute(f"DELETE FROM {table} WHERE run_id=? AND trial_id=?", key)
+            self.db.execute(
+                "UPDATE trials SET metadata_json='{}' WHERE run_id=? AND trial_id=?", key
+            )
+            self._ingest_record(start, run, trial, redactor)
+            for record in (*records, end):
+                if isinstance(record, BlobRecord):
+                    self._external_blob(record, redactor)
+                else:
+                    if (record.run_id, record.trial_id) != key:
+                        raise ValueError("Record belongs to another trial")
+                    self._ingest_record(record, run, trial, redactor)
+            self.db.execute(_ROLLUP, {"run": run, "trial": trial})
+
+    def finish_grading(self, end: TrialEndRecord, grades: Sequence[GradeRecord]) -> None:
+        """Publish all grades and their derived outcome in one commit."""
+        redactor = Redactor()
+        with self.db:
+            for grade in grades:
+                self._ingest_record(grade, end.run_id, end.trial_id, redactor)
+            self._ingest_record(end, end.run_id, end.trial_id, redactor)
+            self.db.execute(_ROLLUP, {"run": end.run_id, "trial": end.trial_id})
+
     def get_run(self, run_id: str) -> dict | None:
         return self._one("SELECT * FROM runs WHERE run_id=?", (run_id,))
 

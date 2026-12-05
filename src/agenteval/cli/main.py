@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import sqlite3
@@ -220,6 +221,65 @@ def _ledger_command(fn):
             raise click.ClickException(str(exc)) from exc
 
     return wrapped
+
+
+@cli.command("run")
+@click.argument("manifest", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option(
+    "--store-dir",
+    envvar="AGENTEVAL_STORE_DIR",
+    default=".agenteval",
+    type=click.Path(file_okay=False, path_type=Path),
+    show_default=True,
+)
+@click.option("--run-id")
+@click.option("--concurrency", type=click.IntRange(min=1))
+@click.option("--resume", is_flag=True, default=None)
+@click.option("--json", "as_json", is_flag=True)
+def run_command(manifest, store_dir, run_id, concurrency, resume, as_json):
+    """Execute a YAML or JSON manifest and checkpoint each trial."""
+    from agenteval.runner.engine import run_manifest
+    from agenteval.runner.manifest import load_manifest
+
+    try:
+        report = asyncio.run(
+            run_manifest(
+                load_manifest(manifest),
+                store_dir=store_dir,
+                run_id_override=run_id,
+                concurrency_override=concurrency,
+                resume=resume,
+            )
+        )
+    except (ValueError, OSError, KeyError, sqlite3.Error) as exc:
+        raise click.ClickException(str(exc)) from exc
+    counts = " ".join(f"{key}={count}" for key, count in sorted(report.outcomes.items()))
+    click.echo(
+        canonical_json(asdict(report))
+        if as_json
+        else f"{report.run_id} | executed={report.executed} skipped={report.skipped} | {counts}"
+    )
+
+
+@cli.command("judge")
+@click.argument("run_id")
+@click.option(
+    "--rubric", required=True, type=click.Path(exists=True, dir_okay=False, path_type=Path)
+)
+@click.option("--trial", "trial_ids", multiple=True)
+@_ledger_command
+def judge_command(store, run_id, rubric, trial_ids, as_json):
+    """Apply an evidence-bound rubric to saved trials."""
+    from agenteval.graders.llm_judge import judge_run, load_rubric
+
+    grades = asyncio.run(judge_run(store, run_id, load_rubric(rubric), trial_ids=trial_ids or None))
+    if as_json:
+        click.echo(canonical_json([g.model_dump() for g in grades]))
+    else:
+        click.echo(f"{run_id} | {len(grades)} grades")
+        for g in grades:
+            verdict = {True: "PASS", False: "FAIL", None: "UNSCORED"}[g.passed]
+            click.echo(f"{g.trial_id} {g.grader_name} {verdict} score={g.score}")
 
 
 @cli.command()

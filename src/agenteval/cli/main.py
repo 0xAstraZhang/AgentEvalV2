@@ -19,6 +19,7 @@ from agenteval.analytics.attribution import (
     export_badcases,
     format_attribution_text,
     search_run,
+    serialize_badcases,
 )
 from agenteval.analytics.inspector import format_inspect_text, inspect_target
 from agenteval.analytics.stats import (
@@ -142,6 +143,32 @@ def proxy(
     except (ValueError, re.error) as exc:
         raise click.BadParameter(str(exc)) from exc
     uvicorn.run(create_proxy_app(config), host=host, port=port)
+
+
+@cli.command()
+@click.option("--host", default="127.0.0.1", show_default=True)
+@click.option("--port", type=click.IntRange(1, 65535), default=8765, show_default=True)
+@click.option(
+    "--store-dir",
+    envvar="AGENTEVAL_STORE_DIR",
+    default=".agenteval",
+    type=click.Path(file_okay=False, path_type=Path),
+    show_default=True,
+)
+@click.option("--open", "open_browser", is_flag=True, help="Open the workbench in your browser.")
+def ui(host, port, store_dir, open_browser):
+    """Serve the local evaluation workbench."""
+    import webbrowser
+
+    import uvicorn
+
+    from agenteval.ui import create_ui_app
+
+    app = create_ui_app(store_dir)
+    if open_browser:
+        address = f"[{host}]" if ":" in host else host
+        webbrowser.open(f"http://{address}:{port}")
+    uvicorn.run(app, host=host, port=port)
 
 
 @cli.command("verify-adapter")
@@ -448,14 +475,7 @@ def annotate_delete(store, annotation_id, as_json):
 def export_command(store, run_id, trial_ids, tag, outcomes, fmt, out, as_json):
     """Export regression cases with pre-failure conversation snapshots."""
     data = export_badcases(store, run_id, trial_ids=trial_ids or None, outcomes=outcomes, tag=tag)
-    if fmt == "jsonl" and not as_json:
-        text = "".join(canonical_json(c) + "\n" for c in data["cases"])
-    elif fmt == "yaml" and not as_json:
-        import yaml
-
-        text = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
-    else:
-        text = canonical_json(data) + "\n"
+    text = serialize_badcases(data, "json" if as_json else fmt)
     if out:
         with click.open_file(out, "w", encoding="utf-8", atomic=True) as stream:
             stream.write(text)

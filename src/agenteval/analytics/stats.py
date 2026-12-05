@@ -82,6 +82,10 @@ def exact_tokens(row):
     return None
 
 
+def cache_hit_rate(cached, inputs):
+    return cached / inputs if cached is not None and inputs else None
+
+
 def _observed(values: Iterable):
     return [v for v in values if v is not None]
 
@@ -127,11 +131,9 @@ def summarize_run(store: AgentEvalStore, run_id: str, *, top_errors: int = 8) ->
     scored = sum(outcomes[o] for o in SCORED)
     tokens = _observed(exact_tokens(r) for r in complete)
     costs = _observed(r["total_cost_usd"] for r in complete)
-    cache = [
-        r["total_cached_input_tokens"] / r["total_input_tokens"]
-        for r in complete
-        if r["total_cached_input_tokens"] is not None and r["total_input_tokens"]
-    ]
+    cache = _observed(
+        cache_hit_rate(r["total_cached_input_tokens"], r["total_input_tokens"]) for r in complete
+    )
     partial_tokens = [
         _observed([r["total_input_tokens"], r["total_output_tokens"]]) for r in partial
     ]

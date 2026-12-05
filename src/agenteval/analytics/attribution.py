@@ -61,9 +61,16 @@ def search_run(
     ]
 
 
-def annotations(store, *, run_id=None, trial_id=None, annotation_id=None, tag=None, limit=None):
+def annotations(
+    store, *, run_id=None, trial_id=None, annotation_id=None, span_uri=None, tag=None, limit=None
+):
     clauses, args = [], []
-    for k, value in (("run_id", run_id), ("trial_id", trial_id), ("annotation_id", annotation_id)):
+    for k, value in (
+        ("run_id", run_id),
+        ("trial_id", trial_id),
+        ("annotation_id", annotation_id),
+        ("span_uri", span_uri),
+    ):
         if value is not None:
             clauses.append(k + "=?")
             args.append(value)
@@ -392,3 +399,15 @@ def export_badcases(
             )
         )
     return dict(cases=cases)
+
+
+def serialize_badcases(data, fmt):
+    if fmt == "jsonl":
+        return "".join(canonical_json(c) + "\n" for c in data["cases"])
+    if fmt == "yaml":
+        import yaml
+
+        return yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+    if fmt == "json":
+        return canonical_json(data) + "\n"
+    raise ValueError("Unknown badcase format")

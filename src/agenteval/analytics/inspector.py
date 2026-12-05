@@ -138,8 +138,8 @@ def _page(text, total, offset, limit):
     )
 
 
-def _project(store, fields, keys, offset, limit, budget=None):
-    """Inspect pages each field independently; an attribution pack also caps the group."""
+def project_fields(store, fields, keys, offset, limit, budget=None):
+    """Page individual fields and optionally share a budget across the selected group."""
     result = {}
     for key in keys:
         if key in REFS.values():
@@ -157,7 +157,7 @@ def _project(store, fields, keys, offset, limit, budget=None):
                     result["omitted_documents"] = True
                     break
                 children = dict(doc.children())
-                item = _project(store, children, children.keys(), offset, limit, budget)
+                item = project_fields(store, children, children.keys(), offset, limit, budget)
                 result[key].append(item)
                 if budget is not None:
                     budget -= len(canonical_json(item))
@@ -230,7 +230,7 @@ def project_span(store, row, select, offset, limit, *, diff=False, full=False):
             ]
         else:
             keys = _DEFAULT[kind]
-        result["fields"] = _project(store, fields, keys, offset, limit, limit if full else None)
+        result["fields"] = project_fields(store, fields, keys, offset, limit, limit if full else None)
     if kind == "llm_call" and (diff or "system_prompt" in select):
         result["prompt_diff"] = prompt_diff(store, row, offset, limit)
     return result

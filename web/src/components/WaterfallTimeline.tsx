@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight, MessageSquare, Scale } from 'lucide-react'
 import type { Annotation, Span, Turn, Waterfall } from '../api/types'
-import { ms, spanName, spanTypeLabels } from './shared'
+import { ms, spanName } from './shared'
+import { useI18n } from '../i18n'
 
 export const hasError = (s: Span) =>
   s.is_error === true ||
@@ -38,6 +39,7 @@ function spanDepths(turns: Turn[]) {
 }
 
 function Timing({ span: s, total }: { span: Span; total: number }) {
+  const { m } = useI18n()
   const scale = (v: number) => Math.max(0, Math.min(100, total > 0 ? (v / total) * 100 : 0))
   const segmented = s.span_type === 'llm_call' && s.ttft_ms !== null && s.generation_ms !== null
   let barClass: string = s.span_type
@@ -47,7 +49,7 @@ function Timing({ span: s, total }: { span: Span; total: number }) {
   return (
     <div
       className="timing-track"
-      title={`${ms(s.rel_start_ms)} offset, ${ms(s.duration_ms)} duration`}
+      title={m.waterfall.timingTitle(ms(s.rel_start_ms), ms(s.duration_ms))}
     >
       {s.duration_ms !== null && total > 0 && (
         <div
@@ -79,6 +81,7 @@ export default function WaterfallTimeline({
   notes: Annotation[]
   select: (uri: string) => void
 }) {
+  const { m } = useI18n()
   const [closed, setClosed] = useState<Set<number>>(new Set())
   const [flashed, setFlashed] = useState<string[]>([])
   const list = useRef<HTMLDivElement>(null)
@@ -120,34 +123,34 @@ export default function WaterfallTimeline({
   }, [jump, data.turns])
 
   return (
-    <section className="sheet timeline-sheet" aria-label="Span waterfall timeline">
+    <section className="sheet timeline-sheet" aria-label={m.waterfall.aria}>
       <div className="sheet-header">
-        <h2>Waterfall</h2>
+        <h2>{m.waterfall.title}</h2>
         <span className="count-text mono">{ms(data.timeline.total_duration_ms)}</span>
       </div>
 
       <div className="timeline-legend">
         <span>
           <i className="type-dot ttft" />
-          TTFT
+          {m.waterfall.ttft}
         </span>
         <span>
           <i className="type-dot llm_call" />
-          Generation
+          {m.waterfall.generation}
         </span>
         {hasUnsplitLlm && (
           <span>
             <i className="type-dot llm-total" />
-            LLM total
+            {m.waterfall.llmTotal}
           </span>
         )}
         <span>
           <i className="type-dot tool_call" />
-          Tool
+          {m.waterfall.tool}
         </span>
         <span>
           <i className="type-dot span-error" />
-          Error
+          {m.waterfall.error}
         </span>
       </div>
 
@@ -170,10 +173,8 @@ export default function WaterfallTimeline({
                 }
               >
                 {isClosed ? <ChevronRight size={15} /> : <ChevronDown size={15} />}
-                <span className="mono">Turn {t.turn_idx}</span>
-                <span className="turn-count">
-                  {t.spans.length} {t.spans.length === 1 ? 'span' : 'spans'}
-                </span>
+                <span className="mono">{m.common.turn(t.turn_idx)}</span>
+                <span className="turn-count">{m.common.spansCount(t.spans.length)}</span>
               </button>
 
               {!isClosed &&
@@ -195,7 +196,7 @@ export default function WaterfallTimeline({
                       style={{ paddingLeft: (depths.get(s.uri) ?? 0) * 12 }}
                     >
                       <i className={'type-dot ' + (hasError(s) ? 'span-error' : s.span_type)} />
-                      <span className="span-title">{spanName(s)}</span>
+                      <span className="span-title">{spanName(s, m.spanTypes)}</span>
                       <span className="span-id">{s.span_id}</span>
                       <span className="span-dur">{ms(s.duration_ms)}</span>
                     </div>
@@ -203,21 +204,21 @@ export default function WaterfallTimeline({
                     <Timing span={s} total={data.timeline.total_duration_ms} />
 
                     <div className="span-meta">
-                      <span>{spanTypeLabels[s.span_type]}</span>
+                      <span>{m.spanTypes[s.span_type]}</span>
                       {s.span_type === 'llm_call' && s.ttft_ms !== null && (
-                        <span className="tabular">TTFT {ms(s.ttft_ms)}</span>
+                        <span className="tabular">{m.waterfall.ttftValue(ms(s.ttft_ms))}</span>
                       )}
-                      {hasError(s) && <span className="span-signal-err">Error</span>}
+                      {hasError(s) && <span className="span-signal-err">{m.waterfall.error}</span>}
                       {s.retry_attempt !== null && s.retry_attempt > 0 && (
-                        <span className="span-signal-warn">Retry ×{s.retry_attempt}</span>
+                        <span className="span-signal-warn">{m.waterfall.retry(s.retry_attempt)}</span>
                       )}
                       {s.prompt_changed && (
-                        <span className="span-signal-prompt">Prompt changed</span>
+                        <span className="span-signal-prompt">{m.waterfall.promptChanged}</span>
                       )}
                       {s.judge_evidence_refs.length > 0 && (
                         <span className="span-signal-evidence">
                           <Scale size={12} />
-                          Evidence
+                          {m.waterfall.evidence}
                         </span>
                       )}
                       {byUri.has(s.uri) && (
@@ -233,7 +234,7 @@ export default function WaterfallTimeline({
           )
         })}
 
-        {!data.turns.length && <div className="empty-state">No spans recorded.</div>}
+        {!data.turns.length && <div className="empty-state">{m.waterfall.empty}</div>}
       </div>
     </section>
   )

@@ -51,7 +51,7 @@
   --neutral-bar: #94a3b8;
 
   /* Typography Families & Scale (2 families, zero text < 13px) */
-  --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-sans: "IBM Plex Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
   --text-stat: 1.625rem;
@@ -482,6 +482,10 @@ input[type="checkbox"] {
   color: var(--muted);
 }
 
+.run-picker span {
+  white-space: nowrap;
+}
+
 .run-picker select {
   min-width: 130px;
   max-width: 220px;
@@ -493,6 +497,42 @@ input[type="checkbox"] {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.lang-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 6px;
+  background-color: var(--surface-subtle);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+  gap: 2px;
+}
+
+.lang-switch > button {
+  min-height: 26px;
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background-color: transparent;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+.lang-switch > button:hover:not(:disabled) {
+  color: var(--ink);
+  background-color: rgba(255, 255, 255, 0.55);
+}
+
+.lang-switch > button[aria-pressed="true"] {
+  background-color: var(--surface);
+  border-color: var(--border);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
 }
 
 /* Main Workspace Container */
@@ -2353,6 +2393,7 @@ dialog::backdrop {
   .topbar-right {
     width: 100%;
     justify-content: space-between;
+    gap: 8px;
   }
 
   .run-picker {

@@ -3,6 +3,7 @@ import { Download, FileCode2 } from 'lucide-react'
 import { api } from '../api/client'
 import type { BadcaseInput, ExportFormat } from '../api/types'
 import { CopyButton, Field, Modal, Notice, useLoad } from './shared'
+import { useI18n } from '../i18n'
 
 export default function BadcaseExportModal({
   run,
@@ -13,6 +14,7 @@ export default function BadcaseExportModal({
   trials: string[]
   close: () => void
 }) {
+  const { m } = useI18n()
   const [format, setFormat] = useState<ExportFormat>('yaml')
   const [cutoffs, setCutoffs] = useState(new Map<string, number>())
   const [body, setBody] = useState<BadcaseInput | null>(null)
@@ -32,7 +34,7 @@ export default function BadcaseExportModal({
   }
 
   return (
-    <Modal title="Export badcases" onClose={close}>
+    <Modal title={m.badcase.title} onClose={close}>
       <form
         className="modal-form"
         onSubmit={e => {
@@ -45,7 +47,7 @@ export default function BadcaseExportModal({
           })
         }}
       >
-        <Field label="Export format">
+        <Field label={m.badcase.format}>
           <select
             value={format}
             onChange={e => {
@@ -62,7 +64,7 @@ export default function BadcaseExportModal({
         </Field>
 
         <div className="field-section">
-          <h3>Snapshot turn cutoff</h3>
+          <h3>{m.badcase.cutoffTitle}</h3>
           <div className="form-row">
             {trials.map(t => (
               <Field key={t} label={t}>
@@ -70,7 +72,7 @@ export default function BadcaseExportModal({
                   type="number"
                   min="0"
                   step="1"
-                  placeholder="Automatic"
+                  placeholder={m.badcase.automaticPlaceholder}
                   value={cutoffs.get(t) ?? ''}
                   onChange={e => {
                     const next = new Map(cutoffs)
@@ -88,7 +90,7 @@ export default function BadcaseExportModal({
         <div className="form-actions">
           <button className="primary" type="submit">
             <FileCode2 size={15} />
-            Preview export
+            {m.badcase.previewExport}
           </button>
         </div>
       </form>
@@ -97,26 +99,20 @@ export default function BadcaseExportModal({
         (data ? (
           <div className="field-section">
             <div className="field-section-head">
-              <h3>
-                {data.count} {data.count === 1 ? 'case' : 'cases'} ({data.filename})
-              </h3>
+              <h3>{m.badcase.casesTitle(data.count, data.filename)}</h3>
               <div className="form-actions">
                 <CopyButton value={data.content} />
                 <button type="button" className="compact primary" onClick={download}>
                   <Download size={14} />
-                  Download file
+                  {m.badcase.downloadFile}
                 </button>
               </div>
             </div>
             <pre className="code-block">{data.content.slice(0, 16000)}</pre>
-            {data.content.length > 16000 && (
-              <p className="muted">
-                Preview limited to 16,000 characters. Copy and download include the full export.
-              </p>
-            )}
+            {data.content.length > 16000 && <p className="muted">{m.badcase.previewLimitNote}</p>}
           </div>
         ) : (
-          <Notice {...preview} loading="Generating badcase export..." />
+          <Notice {...preview} loading={m.badcase.generating} />
         ))}
     </Modal>
   )

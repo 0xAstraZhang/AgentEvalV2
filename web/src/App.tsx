@@ -5,6 +5,7 @@ import RunDashboard from './components/RunDashboard'
 import SideBySideDiff from './components/SideBySideDiff'
 import TrajectoryReader from './components/TrajectoryReader'
 import { CopyButton, Notice, useLoad, type OpenReader } from './components/shared'
+import { useI18n, type Locale } from './i18n'
 
 const readRoute = () => new URLSearchParams(window.location.hash.slice(1))
 
@@ -25,6 +26,7 @@ function BrandMark() {
 }
 
 export default function App() {
+  const { locale, setLocale, m } = useI18n()
   const [route, setRoute] = useState(readRoute)
   useEffect(() => {
     const read = () => setRoute(readRoute())
@@ -79,27 +81,27 @@ export default function App() {
             <button
               type="button"
               className="brand"
-              title={health.data ? 'Local store: ' + health.data.store_dir : 'AgentEval Workbench'}
+              title={health.data ? m.topbar.localStoreTitle(health.data.store_dir) : m.appTitle}
               onClick={() => mode('dashboard')}
             >
               <BrandMark />
               <span className="brand-wordmark">AgentEval</span>
             </button>
             <span className="topbar-divider" aria-hidden="true" />
-            <nav className="topbar-nav" aria-label="Workbench views">
+            <nav className="topbar-nav" aria-label={m.topbar.viewsAria}>
               <button
                 type="button"
                 className={!diff ? 'nav-active' : ''}
                 onClick={() => mode('dashboard')}
               >
-                Dashboard
+                {m.topbar.dashboard}
               </button>
               <button
                 type="button"
                 className={diff ? 'nav-active' : ''}
                 onClick={() => mode('diff')}
               >
-                Compare
+                {m.topbar.compare}
               </button>
             </nav>
             {trial && (
@@ -112,9 +114,9 @@ export default function App() {
 
           <div className="topbar-right">
             <label className="run-picker">
-              <span>Run</span>
+              <span>{m.topbar.runLabel}</span>
               <select
-                aria-label="Active run"
+                aria-label={m.topbar.activeRunAria}
                 value={activeRun}
                 disabled={!items.length}
                 onChange={e =>
@@ -128,7 +130,7 @@ export default function App() {
                   })
                 }
               >
-                {!items.length && <option value="">No runs</option>}
+                {!items.length && <option value="">{m.topbar.noRuns}</option>}
                 {items.map(item => (
                   <option key={item.run_id} value={item.run_id}>
                     {item.run_id}
@@ -144,16 +146,34 @@ export default function App() {
             >
               <Download size={14} />
               <span>
-                Export<span className="export-label-extra"> calibrations (.jsonl)</span>
+                {m.topbar.exportPrefix}
+                <span className="export-label-extra">{m.topbar.exportExtra}</span>
               </span>
             </a>
+            <div className="lang-switch" role="group" aria-label={m.topbar.languageAria}>
+              {(
+                [
+                  ['zh', '中文'],
+                  ['en', 'EN'],
+                ] as readonly [Locale, string][]
+              ).map(([code, label]) => (
+                <button
+                  key={code}
+                  type="button"
+                  aria-pressed={locale === code}
+                  onClick={() => setLocale(code)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
       </header>
 
       <main className="workspace">
         {!runs.data ? (
-          <Notice {...runs} loading="Opening local ledger..." />
+          <Notice {...runs} loading={m.topbar.openingLedger} />
         ) : !items.length ? (
           <EmptyStore retry={runs.retry} storeDir={health.data?.store_dir} />
         ) : (
@@ -169,7 +189,7 @@ export default function App() {
                 base={run}
                 cand={cand}
                 task={route.get('task')}
-                filter={route.get('category') ?? 'All'}
+                filter={route.get('category') ?? 'all'}
                 onChange={navigate}
                 openReader={openReader}
               />
@@ -182,7 +202,7 @@ export default function App() {
                 initialUri={span}
                 onSelect={uri => navigate({ span: uri }, true)}
                 back={back}
-                backLabel={diff ? 'Comparison' : 'Dashboard'}
+                backView={diff ? 'diff' : 'dashboard'}
                 onMutation={() => setRevision(v => v + 1)}
               />
             )}
@@ -194,12 +214,13 @@ export default function App() {
 }
 
 function EmptyStore({ retry, storeDir }: { retry: () => void; storeDir?: string }) {
+  const { m } = useI18n()
   const cmd = 'agenteval ingest path/to/traces.jsonl'
   return (
     <>
       <div className="page-header">
         <div className="page-title-group">
-          <h1>AgentEval workbench</h1>
+          <h1>{m.emptyStore.heading}</h1>
           {storeDir && (
             <div className="meta-line">
               <span className="mono">{storeDir}</span>
@@ -208,18 +229,15 @@ function EmptyStore({ retry, storeDir }: { retry: () => void; storeDir?: string 
         </div>
       </div>
       <section className="sheet empty-store">
-        <h2>No evaluation runs in this store</h2>
-        <p>
-          Ingest a UTP trace or run an evaluation manifest to inspect trial metrics, compare runs,
-          and review judge evidence.
-        </p>
+        <h2>{m.emptyStore.title}</h2>
+        <p>{m.emptyStore.description}</p>
         <div className="command-box">
           <code>{cmd}</code>
           <CopyButton value={cmd} />
         </div>
         <button type="button" className="primary" onClick={retry}>
           <RefreshCw size={14} />
-          Refresh runs
+          {m.emptyStore.refresh}
         </button>
       </section>
     </>

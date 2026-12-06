@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { Crosshair, FileText, Pencil, Plus, Trash2 } from 'lucide-react'
 import { api } from '../api/client'
 import type { Annotation, PackQuery } from '../api/types'
-import { CopyButton, errorText, Field, Modal, Notice, useLoad } from './shared'
+import { CopyButton, errorText, Field, Modal, Notice, num, useLoad } from './shared'
+import { useI18n } from '../i18n'
 
 export interface NoteDraft {
   uri: string | null
@@ -37,6 +38,7 @@ export default function AnnotationPanel({
   removed: (id: string) => void
   jump: (uris: string[]) => void
 }) {
+  const { m } = useI18n()
   const [scope, setScope] = useState<'trial' | 'span'>('trial')
   const [pack, setPack] = useState<PackQuery | null>(null)
   const [deleting, setDeleting] = useState('')
@@ -52,22 +54,22 @@ export default function AnnotationPanel({
     <section className="sheet" id="annotations" style={{ scrollMarginTop: 72 }}>
       <div className="sheet-header">
         <h2>
-          Annotations
+          {m.annotations.title}
           <span className="count-text">{notes.length}</span>
         </h2>
         <button type="button" className="compact" onClick={() => edit({ uri: null })}>
           <Plus size={14} />
-          Add trial note
+          {m.annotations.addTrialNote}
         </button>
       </div>
 
       <div className="sheet-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
         <div>
-          <div className="segmented" role="group" aria-label="Annotation scope">
+          <div className="segmented" role="group" aria-label={m.annotations.scopeAria}>
             {(
               [
-                ['trial', 'Whole trial'],
-                ['span', 'Selected span'],
+                ['trial', m.annotations.wholeTrial],
+                ['span', m.annotations.selectedSpan],
               ] as const
             ).map(([s, label]) => (
               <button
@@ -84,7 +86,7 @@ export default function AnnotationPanel({
 
         {!shown.length && (
           <p className="muted">
-            No annotations recorded for this {scope === 'trial' ? 'trial' : 'span'}.
+            {scope === 'trial' ? m.annotations.emptyTrial : m.annotations.emptySpan}
           </p>
         )}
 
@@ -93,7 +95,7 @@ export default function AnnotationPanel({
             <article className="note-entry" key={n.annotation_id}>
               <div className="note-top">
                 <div className="note-meta">
-                  <span className="note-status">{n.status}</span>
+                  <span className="note-status">{m.annotations.statusLabel(n.status)}</span>
                   {n.author && <span>{n.author}</span>}
                   {n.updated_at && <span>{n.updated_at}</span>}
                 </div>
@@ -101,7 +103,7 @@ export default function AnnotationPanel({
                   <button
                     type="button"
                     className="compact quiet"
-                    aria-label={'Edit annotation ' + n.annotation_id}
+                    aria-label={m.annotations.editAria(n.annotation_id)}
                     onClick={() =>
                       edit({
                         existing: n,
@@ -112,12 +114,12 @@ export default function AnnotationPanel({
                     }
                   >
                     <Pencil size={13} />
-                    Edit
+                    {m.common.edit}
                   </button>
                   <button
                     type="button"
                     className="compact quiet"
-                    aria-label={'Delete annotation ' + n.annotation_id}
+                    aria-label={m.annotations.deleteAria(n.annotation_id)}
                     onClick={() => {
                       setDeleting(n.annotation_id)
                       setError('')
@@ -154,20 +156,20 @@ export default function AnnotationPanel({
               )}
 
               <div className="note-actions">
-                <CopyButton value={n.cli_command} label="Copy attribution command" />
+                <CopyButton value={n.cli_command} label={m.annotations.copyAttributionCmd} />
                 <button
                   type="button"
                   className="compact"
                   onClick={() => setPack({ annotation_id: n.annotation_id })}
                 >
                   <FileText size={13} />
-                  Preview pack
+                  {m.annotations.previewPack}
                 </button>
               </div>
 
               {n.tags.length > 0 && (
                 <details className="message-details">
-                  <summary>Tag-level attribution</summary>
+                  <summary>{m.annotations.tagLevelAttribution}</summary>
                   {n.tags.map(t => (
                     <div key={t} className="tag-cmd-row">
                       <code className="mono">#{t}</code>
@@ -178,14 +180,14 @@ export default function AnnotationPanel({
                           ' --run ' +
                           shellArg(run)
                         }
-                        label="Copy tag command"
+                        label={m.annotations.copyTagCmd}
                       />
                       <button
                         type="button"
                         className="compact"
                         onClick={() => setPack({ tag: t })}
                       >
-                        Preview tag pack
+                        {m.annotations.previewTagPack}
                       </button>
                     </div>
                   ))}
@@ -194,7 +196,7 @@ export default function AnnotationPanel({
 
               {deleting === n.annotation_id && (
                 <div className="callout" role="alert">
-                  <span>Delete this annotation?</span>
+                  <span>{m.annotations.confirmDelete}</span>
                   <div className="form-actions">
                     <button
                       type="button"
@@ -214,7 +216,7 @@ export default function AnnotationPanel({
                         }
                       }}
                     >
-                      Delete
+                      {m.common.delete}
                     </button>
                     <button
                       type="button"
@@ -222,7 +224,7 @@ export default function AnnotationPanel({
                       disabled={busy}
                       onClick={() => setDeleting('')}
                     >
-                      Keep
+                      {m.annotations.keep}
                     </button>
                   </div>
                   {error && <span className="error-text">{error}</span>}
@@ -234,24 +236,23 @@ export default function AnnotationPanel({
       </div>
 
       {pack && (
-        <Modal title="Attribution pack" onClose={() => setPack(null)}>
+        <Modal title={m.annotations.packTitle} onClose={() => setPack(null)}>
           {preview.data ? (
             <>
               <div className="command-box" style={{ justifyContent: 'space-between' }}>
                 <code>{preview.data.cli_command}</code>
-                <CopyButton value={preview.data.cli_command} label="Copy command" />
+                <CopyButton value={preview.data.cli_command} label={m.annotations.copyCommand} />
               </div>
               <div className="field-section-head">
                 <span className="count-text">
-                  {preview.data.items.length} {preview.data.items.length === 1 ? 'anchor' : 'anchors'}{' '}
-                  ({preview.data.max_chars.toLocaleString()} character budget)
+                  {m.annotations.packBudget(preview.data.items.length, num(preview.data.max_chars))}
                 </span>
-                <CopyButton value={preview.data.text} label="Copy pack" />
+                <CopyButton value={preview.data.text} label={m.annotations.copyPack} />
               </div>
               <pre className="code-block">{preview.data.text}</pre>
             </>
           ) : (
-            <Notice {...preview} loading="Building attribution pack..." />
+            <Notice {...preview} loading={m.annotations.buildingPack} />
           )}
         </Modal>
       )}
@@ -272,6 +273,7 @@ export function NoteEditorModal({
   close: () => void
   save: (n: Annotation) => void
 }) {
+  const { m } = useI18n()
   const source = draft.existing
   const [tags, setTags] = useState(source?.tags ?? [])
   const [custom, setCustom] = useState('')
@@ -288,12 +290,12 @@ export function NoteEditorModal({
   }, [])
 
   const inputTags = custom
-    .split(',')
+    .split(/[,，、]/)
     .map(t => t.trim())
     .filter(Boolean)
 
   return (
-    <Modal title={source ? 'Edit annotation' : 'New annotation'} onClose={close}>
+    <Modal title={source ? m.annotations.editModalTitle : m.annotations.newModalTitle} onClose={close}>
       <form
         className="modal-form"
         onSubmit={async e => {
@@ -327,11 +329,11 @@ export function NoteEditorModal({
         }}
       >
         <div className="muted">
-          Target: <code className="mono">{draft.uri ?? `eval://${run}/${trial}`}</code>
+          {m.annotations.target} <code className="mono">{draft.uri ?? `eval://${run}/${trial}`}</code>
         </div>
 
         <div className="field">
-          <span>Preset tags</span>
+          <span>{m.annotations.presetTags}</span>
           <div className="preset-tags">
             {[...new Set([...presets, ...tags])].map(t => (
               <button
@@ -343,40 +345,40 @@ export function NoteEditorModal({
                   setTags(old => (old.includes(t) ? old.filter(x => x !== t) : [...old, t]))
                 }
               >
-                #{t}
+                {m.annotations.presetTagLabel(t)}
               </button>
             ))}
           </div>
         </div>
 
-        <Field label="Custom tags">
+        <Field label={m.annotations.customTags}>
           <input
             value={custom}
             onChange={e => setCustom(e.target.value)}
-            placeholder="Comma-separated tags"
+            placeholder={m.annotations.customTagsPlaceholder}
           />
         </Field>
 
-        <Field label="Note">
+        <Field label={m.annotations.note}>
           <textarea
             ref={textareaRef}
             rows={3}
             value={note}
             onChange={e => setNote(e.target.value)}
-            placeholder="Describe the failure mode or root cause..."
+            placeholder={m.annotations.notePlaceholder}
           />
         </Field>
 
-        <Field label="Field path (optional)">
+        <Field label={m.annotations.fieldPath}>
           <input value={field} onChange={e => setField(e.target.value)} />
         </Field>
 
-        <Field label="Snippet (optional)">
+        <Field label={m.annotations.snippet}>
           <textarea rows={2} value={snippet} onChange={e => setSnippet(e.target.value)} />
         </Field>
 
         {source && (
-          <Field label="Status">
+          <Field label={m.annotations.status}>
             <input required value={status} onChange={e => setStatus(e.target.value)} />
           </Field>
         )}
@@ -393,10 +395,10 @@ export function NoteEditorModal({
             className="primary"
             disabled={busy || (!tags.length && !inputTags.length && !note.trim() && !snippet.trim())}
           >
-            Save annotation
+            {m.annotations.saveAnnotation}
           </button>
           <button type="button" className="quiet" onClick={close} disabled={busy}>
-            Cancel
+            {m.common.cancel}
           </button>
         </div>
       </form>

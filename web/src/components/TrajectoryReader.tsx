@@ -14,6 +14,7 @@ import {
 import { api } from '../api/client'
 import type { Annotation, Calibration, Waterfall } from '../api/types'
 import { CopyButton, ms, Notice, num, OutcomeBadge, useLoad } from './shared'
+import { useI18n } from '../i18n'
 import AnnotationPanel, { NoteEditorModal, type NoteDraft } from './AnnotationPanel'
 import BadcaseExportModal from './BadcaseExportModal'
 import FourDimInspector from './FourDimInspector'
@@ -24,15 +25,18 @@ interface Props {
   run: string
   trial: string
   initialUri: string | null
-  backLabel: string
+  backView: 'dashboard' | 'diff'
   back: () => void
   onSelect: (uri: string) => void
   onMutation: () => void
 }
 
 export default function TrajectoryReader(props: Props) {
+  const { m } = useI18n()
   const { run, trial } = props
   const result = useLoad(JSON.stringify([run, trial]), signal => api.waterfall(run, trial, signal))
+  const backText =
+    props.backView === 'diff' ? m.reader.backToComparison : m.reader.backToDashboard
   return (
     <>
       {result.data ? (
@@ -42,10 +46,10 @@ export default function TrajectoryReader(props: Props) {
           <div className="reader-nav-row">
             <button type="button" className="quiet back-link" onClick={props.back}>
               <ArrowLeft size={15} />
-              Back to {props.backLabel}
+              {backText}
             </button>
           </div>
-          <Notice {...result} loading="Loading trajectory..." />
+          <Notice {...result} loading={m.reader.loadingTrajectory} />
         </>
       )}
     </>
@@ -58,10 +62,12 @@ function Reader({
   initialUri,
   data,
   back,
-  backLabel,
+  backView,
   onSelect,
   onMutation,
 }: Props & { data: Waterfall }) {
+  const { m } = useI18n()
+  const backText = backView === 'diff' ? m.reader.backToComparison : m.reader.backToDashboard
   const [grades, setGrades] = useState(data.grades)
   const [notes, setNotes] = useState(data.annotations)
   const [draft, setDraft] = useState<NoteDraft | null>(null)
@@ -124,11 +130,11 @@ function Reader({
       <div className="reader-nav-row">
         <button type="button" className="quiet back-link" onClick={back}>
           <ArrowLeft size={15} />
-          Back to {backLabel}
+          {backText}
         </button>
         <button type="button" className="compact" onClick={() => setExporting(true)}>
           <Download size={14} />
-          Export badcase
+          {m.reader.exportBadcase}
         </button>
       </div>
 
@@ -137,11 +143,11 @@ function Reader({
           <div className="page-title-row">
             <h1>{trial}</h1>
             <OutcomeBadge value={t.outcome} />
-            {t.partial && <span className="partial-flag">Partial</span>}
+            {t.partial && <span className="partial-flag">{m.common.partial}</span>}
           </div>
           <div className="meta-line">
             <code className="mono">{trialUri}</code>
-            <CopyButton value={trialUri} label="Copy URI" />
+            <CopyButton value={trialUri} label={m.common.copyUri} />
           </div>
         </div>
       </div>
@@ -150,14 +156,13 @@ function Reader({
         <div className="reader-facts">
           <span>
             <Layers3 size={14} className="muted" />
-            {t.turn_count} {t.turn_count === 1 ? 'turn' : 'turns'}, {t.span_count}{' '}
-            {t.span_count === 1 ? 'span' : 'spans'}
+            {m.common.turnsAndSpans(t.turn_count, t.span_count)}
           </span>
           <span>
             <Clock3 size={14} className="muted" />
             {ms(t.duration_ms)}
           </span>
-          {t.total_tokens !== null && <span>{num(t.total_tokens)} tokens</span>}
+          {t.total_tokens !== null && <span>{m.common.tokensValue(num(t.total_tokens))}</span>}
         </div>
 
         <div className="reader-anchors">
@@ -167,7 +172,7 @@ function Reader({
             onClick={() => document.getElementById('judges')?.scrollIntoView({ behavior: 'smooth' })}
           >
             <Scale size={14} />
-            {grades.length} {grades.length === 1 ? 'grade' : 'grades'}
+            {m.reader.gradesCount(grades.length)}
           </button>
           <button
             type="button"
@@ -177,16 +182,16 @@ function Reader({
             }
           >
             <MessageSquare size={14} />
-            {notes.length} {notes.length === 1 ? 'annotation' : 'annotations'}
+            {m.reader.annotationsCount(notes.length)}
           </button>
         </div>
       </div>
 
       {hasTriage && (
-        <div className="triage-bar" role="region" aria-label="Triage jump targets">
+        <div className="triage-bar" role="region" aria-label={m.reader.triageAria}>
           <span className="triage-label">
             <Zap size={14} />
-            Triage jumps
+            {m.reader.triageJumps}
           </span>
           {q.slowest_llm && (
             <button
@@ -195,7 +200,7 @@ function Reader({
               onClick={() => select([q.slowest_llm!.uri])}
             >
               <Clock3 size={13} />
-              Slowest LLM ({ms(q.slowest_llm.duration_ms)})
+              {m.reader.slowestLlm(ms(q.slowest_llm.duration_ms))}
             </button>
           )}
           {q.slowest_tool && (
@@ -205,7 +210,7 @@ function Reader({
               onClick={() => select([q.slowest_tool!.uri])}
             >
               <Wrench size={13} />
-              Slowest tool ({ms(q.slowest_tool.duration_ms)})
+              {m.reader.slowestTool(ms(q.slowest_tool.duration_ms))}
             </button>
           )}
           {q.spin_loops.map((l, i) => (
@@ -216,7 +221,7 @@ function Reader({
               onClick={() => select([l.start_uri, l.end_uri])}
             >
               <Repeat2 size={13} />
-              Spin loop: {l.kind} ×{l.count}
+              {m.reader.spinLoop(m.reader.spinLoopKinds[l.kind] ?? l.kind, l.count)}
             </button>
           ))}
           {q.context_jumps.map(j => (
@@ -227,7 +232,7 @@ function Reader({
               onClick={() => select([j.span_uri])}
             >
               <GitBranch size={13} />
-              Context jump +{num(j.delta_tokens)} tokens
+              {m.reader.contextJump(num(j.delta_tokens))}
             </button>
           ))}
         </div>
@@ -236,7 +241,7 @@ function Reader({
       {initialUri && !match && (
         <div className="callout" role="status">
           <div className="callout-main">
-            <span>Span unavailable in this trial: {initialUri}</span>
+            <span>{m.reader.spanUnavailable(initialUri)}</span>
           </div>
         </div>
       )}
@@ -253,7 +258,7 @@ function Reader({
           <FourDimInspector key={active.uri} span={active} annotate={setDraft} />
         ) : (
           <section className="sheet empty-state">
-            <span>Span details will appear once a span is recorded.</span>
+            <span>{m.reader.emptyInspector}</span>
           </section>
         )}
       </div>

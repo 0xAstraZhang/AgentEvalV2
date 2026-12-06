@@ -22,28 +22,29 @@ import {
   useLoad,
   type OpenReader,
 } from './shared'
-
-const labels: Record<Category, string> = {
-  fixed: 'Fixed',
-  regressed: 'Regressed',
-  still_failing: 'Still failing',
-  still_passing: 'Still passing',
-  infra_excluded: 'Infra excluded',
-  partial_excluded: 'Partial excluded',
-  digest_mismatch: 'Digest mismatch',
-  unmatched: 'Unmatched / ambiguous',
-}
+import { useI18n, type DiffFilter } from '../i18n'
 
 const classifications = ['regressed', 'fixed', 'still_failing', 'still_passing'] as const
-const excludedLabel = 'Excluded / mismatch'
-const pp = (v: number | null) => (v === null ? '-' : signed(v * 100, 1) + ' pp')
-
-const metricDeltaLabels: Record<string, string> = {
-  duration_ms: 'Duration (ms)',
-  total_tokens: 'Tokens',
-  cache_hit_rate: 'Cache hit',
-  tool_error_count: 'Tool errors',
+const validFilters = new Set<DiffFilter>([
+  'all',
+  'regressed',
+  'fixed',
+  'still_failing',
+  'still_passing',
+  'excluded',
+])
+const legacyFilterMap: Record<string, DiffFilter> = {
+  All: 'all',
+  Regressed: 'regressed',
+  Fixed: 'fixed',
+  'Still failing': 'still_failing',
+  'Still passing': 'still_passing',
+  'Excluded / mismatch': 'excluded',
 }
+const normalizeFilter = (raw: string): DiffFilter =>
+  validFilters.has(raw as DiffFilter) ? (raw as DiffFilter) : (legacyFilterMap[raw] ?? 'all')
+
+const pp = (v: number | null) => (v === null ? '-' : signed(v * 100, 1) + ' pp')
 
 interface Props {
   runs: RunItem[]
@@ -64,6 +65,8 @@ export default function SideBySideDiff({
   onChange,
   openReader,
 }: Props) {
+  const { m } = useI18n()
+  const activeFilter = normalizeFilter(filter)
   const paired = !!base && !!cand && base !== cand
   const result = useLoad(paired ? JSON.stringify([base, cand]) : null, sig =>
     api.diff(base, cand, sig),
@@ -83,11 +86,11 @@ export default function SideBySideDiff({
   ).length
 
   const visibleTasks = taskRows.filter(row => {
-    if (filter === 'All') return true
-    if (filter === excludedLabel) {
+    if (activeFilter === 'all') return true
+    if (activeFilter === 'excluded') {
       return !(classifications as readonly Category[]).includes(row.category)
     }
-    return labels[row.category] === filter
+    return row.category === activeFilter
   })
 
   const alignment = useLoad(paired && canAlign ? JSON.stringify([base, cand, task]) : null, sig =>
@@ -107,25 +110,25 @@ export default function SideBySideDiff({
           ? 'delta-negative'
           : ''
 
-  const tabs: [string, number][] = [
-    ['All', taskRows.length],
-    ...classifications.map(k => [labels[k], diff ? diff[k].length : 0] as [string, number]),
-    [excludedLabel, excludedCount],
+  const tabs: [DiffFilter, number][] = [
+    ['all', taskRows.length],
+    ...classifications.map(k => [k, diff ? diff[k].length : 0] as [DiffFilter, number]),
+    ['excluded', excludedCount],
   ]
 
   return (
     <>
       <div className="page-header">
         <div className="page-title-group">
-          <h1>Compare runs</h1>
+          <h1>{m.diff.title}</h1>
           <div className="meta-line">
-            <span>Paired task comparison with bootstrap 95% confidence interval</span>
+            <span>{m.diff.subtitle}</span>
           </div>
         </div>
       </div>
 
-      <section className="sheet compare-bar" aria-label="Run selection">
-        <Field label="Baseline run">
+      <section className="sheet compare-bar" aria-label={m.diff.runSelectionAria}>
+        <Field label={m.diff.baselineRun}>
           <select
             value={base}
             onChange={e => onChange({ run: e.target.value, task: null, category: null })}
@@ -141,20 +144,20 @@ export default function SideBySideDiff({
         <button
           type="button"
           className="compare-swap icon-only"
-          title="Swap baseline and candidate runs"
-          aria-label="Swap baseline and candidate runs"
+          title={m.diff.swapAria}
+          aria-label={m.diff.swapAria}
           disabled={!paired}
           onClick={() => onChange({ run: cand, cand: base, task: null })}
         >
           <ArrowLeftRight size={15} />
         </button>
 
-        <Field label="Candidate run">
+        <Field label={m.diff.candidateRun}>
           <select
             value={cand}
             onChange={e => onChange({ cand: e.target.value, task: null, category: null })}
           >
-            {!cand && <option value="">Select a run</option>}
+            {!cand && <option value="">{m.diff.selectRun}</option>}
             {runs.map(r => (
               <option key={r.run_id} value={r.run_id}>
                 {r.run_id}
@@ -166,63 +169,71 @@ export default function SideBySideDiff({
 
       {!paired ? (
         <section className="sheet empty-state">
-          <span>Select two different runs above to compare paired tasks.</span>
+          <span>{m.diff.selectTwoPrompt}</span>
         </section>
       ) : !diff ? (
-        <Notice {...result} loading="Computing paired diff..." />
+        <Notice {...result} loading={m.diff.computingDiff} />
       ) : (
         <>
-          <section className="sheet" aria-label="Comparison summary">
+          <section className="sheet" aria-label={m.diff.summaryAria}>
             <div className="metrics-ledger">
               <article className="metric-cell">
-                <div className="metric-label">Paired tasks</div>
+                <div className="metric-label">{m.diff.pairedTasks}</div>
                 <div className="metric-value">{num(diff.paired_tasks)}</div>
                 <div className="metric-sub tabular">
-                  <span className="delta-positive">{diff.fixed.length} fixed</span>,{' '}
-                  <span className="delta-negative">{diff.regressed.length} regressed</span>
+                  <span className="delta-positive">{m.diff.fixedCount(diff.fixed.length)}</span>,{' '}
+                  <span className="delta-negative">
+                    {m.diff.regressedCount(diff.regressed.length)}
+                  </span>
                 </div>
               </article>
 
               <article className="metric-cell">
-                <div className="metric-label">Pass rate (baseline to candidate)</div>
+                <div className="metric-label">{m.diff.passRateTransition}</div>
                 <div className="metric-value" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <span>{pct(diff.base_pass_rate)}</span>
                   <ArrowRight size={18} className="muted" />
                   <span>{pct(diff.cand_pass_rate)}</span>
                 </div>
                 <div className="metric-sub tabular">
-                  {diff.still_passing.length} still passing, {diff.still_failing.length} still
-                  failing
+                  {m.diff.stillPassingFailing(
+                    diff.still_passing.length,
+                    diff.still_failing.length,
+                  )}
                 </div>
               </article>
 
               <article className="metric-cell">
-                <div className="metric-label">Pass rate delta</div>
+                <div className="metric-label">{m.diff.passRateDelta}</div>
                 <div className={'metric-value ' + deltaClass}>{pp(diff.pass_rate_delta)}</div>
-                <div className="metric-sub">Candidate minus baseline</div>
+                <div className="metric-sub">{m.diff.candMinusBase}</div>
               </article>
 
               <article className="metric-cell">
-                <div className="metric-label">Paired bootstrap 95% CI</div>
+                <div className="metric-label">{m.diff.bootstrapCi}</div>
                 <div className="metric-value">
                   {formatInterval(diff.pass_rate_delta_ci_95, pp)}
                 </div>
-                <div className="metric-sub">Paired task resampling</div>
+                <div className="metric-sub">{m.diff.pairedResampling}</div>
               </article>
             </div>
 
             <div className="audit-strip">
               <span>
-                Digest mismatches<strong>{diff.digest_mismatches.length}</strong>
+                {m.diff.digestMismatches}
+                <strong>{diff.digest_mismatches.length}</strong>
               </span>
               <span>
-                Partial excluded<strong>{diff.partial_excluded.length}</strong>
+                {m.diff.partialExcluded}
+                <strong>{diff.partial_excluded.length}</strong>
               </span>
               <span>
-                Infra excluded<strong>{diff.infra_excluded.length}</strong>
+                {m.diff.infraExcluded}
+                <strong>{diff.infra_excluded.length}</strong>
               </span>
               <span>
-                Unmatched / ambiguous<strong>{diff.unmatched_or_ambiguous_tasks.length}</strong>
+                {m.diff.unmatchedAmbiguous}
+                <strong>{diff.unmatched_or_ambiguous_tasks.length}</strong>
               </span>
             </div>
           </section>
@@ -231,7 +242,7 @@ export default function SideBySideDiff({
             <section className="sheet">
               <div className="sheet-header">
                 <h2>
-                  Error signature deltas
+                  {m.diff.errorSigDeltas}
                   <span className="count-text">{diff.error_deltas.length}</span>
                 </h2>
               </div>
@@ -255,23 +266,21 @@ export default function SideBySideDiff({
           <section className="sheet">
             <div className="sheet-header">
               <h2>
-                Task comparison
-                <span className="count-text">
-                  {visibleTasks.length} {visibleTasks.length === 1 ? 'task' : 'tasks'}
-                </span>
+                {m.diff.taskComparison}
+                <span className="count-text">{m.diff.tasksCount(visibleTasks.length)}</span>
               </h2>
             </div>
 
-            <div className="underline-tabs" role="tablist" aria-label="Filter tasks by change">
-              {tabs.map(([label, count]) => (
+            <div className="underline-tabs" role="tablist" aria-label={m.diff.filterTasksAria}>
+              {tabs.map(([key, count]) => (
                 <button
-                  key={label}
+                  key={key}
                   type="button"
                   role="tab"
-                  aria-selected={label === filter}
-                  onClick={() => onChange({ category: label, task: null })}
+                  aria-selected={key === activeFilter}
+                  onClick={() => onChange({ category: key, task: null })}
                 >
-                  <span>{label}</span>
+                  <span>{m.diffTabs[key]}</span>
                   <span className="tab-count">{count}</span>
                 </button>
               ))}
@@ -281,13 +290,13 @@ export default function SideBySideDiff({
               <table>
                 <thead>
                   <tr>
-                    <th>Task</th>
-                    <th>Change</th>
-                    <th>Baseline</th>
-                    <th>Candidate</th>
-                    <th className="num">Duration</th>
-                    <th className="num">Tokens</th>
-                    <th style={{ width: 32 }} aria-label="Inspect" />
+                    <th>{m.diff.colTask}</th>
+                    <th>{m.diff.colChange}</th>
+                    <th>{m.diff.colBaseline}</th>
+                    <th>{m.diff.colCandidate}</th>
+                    <th className="num">{m.diff.colDuration}</th>
+                    <th className="num">{m.diff.colTokens}</th>
+                    <th style={{ width: 32 }} aria-label={m.diff.colInspectAria} />
                   </tr>
                 </thead>
                 <tbody>
@@ -307,11 +316,11 @@ export default function SideBySideDiff({
                               onChange({ task: r.task_id })
                             }}
                           >
-                            {r.task_id || '(empty ID)'}
+                            {r.task_id || m.diff.emptyId}
                           </button>
                         ) : (
                           <div>
-                            <span className="muted">Missing task ID</span>
+                            <span className="muted">{m.diff.missingTaskId}</span>
                             {diff.unmatched_or_ambiguous_tasks
                               .filter(a => a.task_id === null)
                               .map((a, i) => (
@@ -330,16 +339,16 @@ export default function SideBySideDiff({
                       <td>
                         <span className={'status-pill tone-' + r.category}>
                           <i className="status-dot" />
-                          {labels[r.category]}
+                          {m.categories[r.category]}
                         </span>
                       </td>
                       <td>
                         <OutcomeBadge value={r.base_outcome} />
-                        {r.base_partial && <span className="partial-flag">Partial</span>}
+                        {r.base_partial && <span className="partial-flag">{m.common.partial}</span>}
                       </td>
                       <td>
                         <OutcomeBadge value={r.cand_outcome} />
-                        {r.cand_partial && <span className="partial-flag">Partial</span>}
+                        {r.cand_partial && <span className="partial-flag">{m.common.partial}</span>}
                       </td>
                       <td className="num mono">
                         {r.base_duration_ms !== null || r.cand_duration_ms !== null
@@ -360,29 +369,27 @@ export default function SideBySideDiff({
               </table>
             </div>
 
-            {!visibleTasks.length && (
-              <div className="empty-state">No tasks in this category.</div>
-            )}
+            {!visibleTasks.length && <div className="empty-state">{m.diff.noTasksInCategory}</div>}
           </section>
 
           {task !== null && (
             <section className="sheet" ref={comparison} style={{ scrollMarginTop: 72 }}>
               <div className="aligned-header-bar">
                 <h2>
-                  Aligned turns
+                  {m.diff.alignedTurns}
                   <span className="count-text mono">{task}</span>
                 </h2>
               </div>
 
               {!canAlign && ambiguous ? (
                 <div className="sheet-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                  <p>Multiple trials match this task. Open an individual trajectory below.</p>
+                  <p>{m.diff.multipleTrialsNotice}</p>
                   <TrialLinks base={base} cand={cand} item={ambiguous} openReader={openReader} />
                 </div>
               ) : alignment.data ? (
                 <Aligned data={alignment.data} openReader={openReader} />
               ) : (
-                <Notice {...alignment} loading="Loading aligned turns..." />
+                <Notice {...alignment} loading={m.diff.loadingAligned} />
               )}
             </section>
           )}
@@ -430,6 +437,7 @@ function TrialLinks({
 }
 
 function Aligned({ data: d, openReader }: { data: TaskDiff; openReader: OpenReader }) {
+  const { m } = useI18n()
   const first = useRef<HTMLElement>(null)
 
   return (
@@ -440,9 +448,7 @@ function Aligned({ data: d, openReader }: { data: TaskDiff; openReader: OpenRead
             <div className="callout-main">
               <TriangleAlert size={16} />
               <span>
-                {d.base_trial && d.cand_trial
-                  ? 'Task digests differ. Inputs may have changed between runs.'
-                  : 'Only one run contains a trial for this task. Digest comparison is unavailable.'}
+                {d.base_trial && d.cand_trial ? m.diff.digestDifferNotice : m.diff.singleSideNotice}
               </span>
             </div>
           </div>
@@ -457,17 +463,17 @@ function Aligned({ data: d, openReader }: { data: TaskDiff; openReader: OpenRead
             onClick={() => first.current?.scrollIntoView({ block: 'center', behavior: 'smooth' })}
           >
             <ArrowDownToLine size={14} />
-            Jump to first divergence (Turn {d.first_divergence_turn})
+            {m.diff.jumpToDivergence(d.first_divergence_turn)}
           </button>
         ) : (
-          <span className="muted">No turn divergence observed</span>
+          <span className="muted">{m.diff.noDivergence}</span>
         )}
       </div>
 
       <dl className="delta-strip">
         {Object.entries(d.metric_deltas).map(([key, v]) => (
           <div key={key}>
-            <dt>{metricDeltaLabels[key] ?? key.replaceAll('_', ' ')}</dt>
+            <dt>{m.diff.metricDeltas[key] ?? key.replaceAll('_', ' ')}</dt>
             <dd>{key === 'cache_hit_rate' ? pp(v) : signed(v)}</dd>
           </div>
         ))}
@@ -476,24 +482,24 @@ function Aligned({ data: d, openReader }: { data: TaskDiff; openReader: OpenRead
       <div className="split-columns-head">
         {(
           [
-            ['Baseline', d.base_trial],
-            ['Candidate', d.cand_trial],
+            ['base', m.diff.baseline, d.base_trial],
+            ['cand', m.diff.candidate, d.cand_trial],
           ] as const
-        ).map(([label, trial]) => (
-          <div key={label}>
+        ).map(([key, label, trial]) => (
+          <div key={key}>
             <h3>{label}</h3>
             {trial ? (
               <button
                 type="button"
                 className="compact"
-                title={'Open trial in Trajectory Reader: ' + trial.trial_id}
+                title={m.diff.openTrialTitle(trial.trial_id)}
                 onClick={() => openReader(trial.run_id, trial.trial_id)}
               >
                 <span className="mono">{trial.trial_id}</span>
                 <ExternalLink size={12} />
               </button>
             ) : (
-              <span className="muted">No trial</span>
+              <span className="muted">{m.diff.noTrial}</span>
             )}
           </div>
         ))}
@@ -506,10 +512,10 @@ function Aligned({ data: d, openReader }: { data: TaskDiff; openReader: OpenRead
           className={'aligned-turn ' + (t.diverged ? 'diverged' : '')}
         >
           <div className="aligned-turn-head">
-            <strong>Turn {t.turn_idx}</strong>
+            <strong>{m.common.turn(t.turn_idx)}</strong>
             {t.divergence_reasons.length > 0 && (
               <span className="divergence-note">
-                Diverged: {t.divergence_reasons.join(', ')}
+                {m.diff.divergedLabel(t.divergence_reasons.map(m.diff.divergenceReason))}
               </span>
             )}
           </div>
@@ -527,7 +533,7 @@ function Aligned({ data: d, openReader }: { data: TaskDiff; openReader: OpenRead
                       key={s.uri}
                       type="button"
                       className="align-span-btn"
-                      title={'Open in Trajectory Reader: ' + s.uri}
+                      title={m.diff.openSpanTitle(s.uri)}
                       onClick={() => {
                         const trial = d[side === 'base' ? 'base_trial' : 'cand_trial']!
                         openReader(trial.run_id, trial.trial_id, s.uri)
@@ -535,19 +541,19 @@ function Aligned({ data: d, openReader }: { data: TaskDiff; openReader: OpenRead
                     >
                       <i className={'type-dot ' + s.span_type} />
                       <span className="align-span-meta">
-                        <span className="align-span-title">{spanName(s)}</span>
+                        <span className="align-span-title">{spanName(s, m.spanTypes)}</span>
                         <span className="align-span-sub">
                           {s.span_id} · {ms(s.duration_ms)}
                         </span>
                       </span>
                       <span className="align-open">
-                        Open
+                        {m.common.open}
                         <ExternalLink size={12} />
                       </span>
                     </button>
                   ))
                 ) : (
-                  <p className="muted">No spans in this turn.</p>
+                  <p className="muted">{m.diff.noSpansInTurn}</p>
                 )}
               </div>
             ))}
@@ -555,9 +561,7 @@ function Aligned({ data: d, openReader }: { data: TaskDiff; openReader: OpenRead
         </article>
       ))}
 
-      {!d.aligned_turns.length && (
-        <div className="empty-state">No spans recorded on either side.</div>
-      )}
+      {!d.aligned_turns.length && <div className="empty-state">{m.diff.noSpansEitherSide}</div>}
     </div>
   )
 }

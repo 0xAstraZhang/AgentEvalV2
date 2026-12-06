@@ -3,8 +3,7 @@ import { Crosshair, Download, Pencil } from 'lucide-react'
 import { api } from '../api/client'
 import type { Calibration, Dimension, Grade } from '../api/types'
 import { errorText, Facts, Field, ms, num, usd } from './shared'
-
-const verdict = (v: boolean | null) => (v === null ? '-' : v ? 'Pass' : 'Fail')
+import { useI18n } from '../i18n'
 
 export default function JudgePanel({
   run,
@@ -17,16 +16,17 @@ export default function JudgePanel({
   jump: (uris: string[]) => void
   onSave: (c: Calibration) => void
 }) {
+  const { m } = useI18n()
   return (
     <section className="sheet" id="judges" style={{ scrollMarginTop: 72 }}>
       <div className="sheet-header">
         <h2>
-          Judge review
+          {m.judge.title}
           <span className="count-text">{grades.length}</span>
         </h2>
         <a className="btn compact" download href={api.calibrationDownload(run)}>
           <Download size={14} />
-          Export calibrations
+          {m.judge.exportCalibrations}
         </a>
       </div>
 
@@ -35,17 +35,17 @@ export default function JudgePanel({
           <div className="grade-title">
             <h3>{g.grader_name}</h3>
             <span className="count-text">
-              {g.grader_type === 'llm_judge' ? 'LLM judge' : 'Deterministic'}
+              {g.grader_type === 'llm_judge' ? m.judge.llmJudge : m.judge.deterministic}
             </span>
           </div>
 
           <Facts
             items={[
-              ['Model', g.judge_accounting.model],
-              ['Input tokens', num(g.judge_accounting.input_tokens)],
-              ['Output tokens', num(g.judge_accounting.output_tokens)],
-              ['Duration', ms(g.judge_accounting.duration_ms)],
-              ['Cost', usd(g.judge_accounting.cost_usd)],
+              [m.judge.model, g.judge_accounting.model],
+              [m.judge.inputTokens, num(g.judge_accounting.input_tokens)],
+              [m.judge.outputTokens, num(g.judge_accounting.output_tokens)],
+              [m.judge.duration, ms(g.judge_accounting.duration_ms)],
+              [m.judge.cost, usd(g.judge_accounting.cost_usd)],
             ]}
           />
 
@@ -55,9 +55,7 @@ export default function JudgePanel({
         </article>
       ))}
 
-      {!grades.length && (
-        <div className="empty-state">No grades recorded for this trial.</div>
-      )}
+      {!grades.length && <div className="empty-state">{m.judge.empty}</div>}
     </section>
   )
 }
@@ -73,6 +71,8 @@ function Review({
   jump: (uris: string[]) => void
   onSave: (c: Calibration) => void
 }) {
+  const { m } = useI18n()
+  const verdict = (v: boolean | null) => (v === null ? '-' : v ? m.common.pass : m.common.fail)
   const [editing, setEditing] = useState(false)
   const [score, setScore] = useState('')
   const [passed, setPassed] = useState('')
@@ -90,7 +90,7 @@ function Review({
   return (
     <div className="review-row">
       <div className="review-row-head">
-        <h4>{dim?.name ?? 'Overall grade'}</h4>
+        <h4>{dim?.name ?? m.judge.overallGrade}</h4>
         <div className="review-score">
           <span
             className={
@@ -114,7 +114,7 @@ function Review({
             onClick={() => setEditing(!editing)}
           >
             <Pencil size={12} />
-            Calibrate
+            {m.judge.calibrate}
           </button>
         </div>
       </div>
@@ -137,7 +137,7 @@ function Review({
           ))}
           {refs.length > 1 && (
             <button type="button" className="compact quiet" onClick={() => jump(refs)}>
-              Highlight all
+              {m.judge.highlightAll}
             </button>
           )}
         </div>
@@ -175,7 +175,7 @@ function Review({
           }}
         >
           <div className="form-row">
-            <Field label="Calibrated score">
+            <Field label={m.judge.calibratedScore}>
               <input
                 type="number"
                 step="any"
@@ -184,18 +184,18 @@ function Review({
                 onChange={e => setScore(e.target.value)}
               />
             </Field>
-            <Field label="Calibrated verdict">
+            <Field label={m.judge.calibratedVerdict}>
               <select value={passed} onChange={e => setPassed(e.target.value)}>
-                <option value="">Unspecified</option>
-                <option value="true">Pass</option>
-                <option value="false">Fail</option>
+                <option value="">{m.judge.unspecified}</option>
+                <option value="true">{m.common.pass}</option>
+                <option value="false">{m.common.fail}</option>
               </select>
             </Field>
           </div>
-          <Field label="Rationale">
+          <Field label={m.judge.rationale}>
             <textarea rows={2} value={reason} onChange={e => setReason(e.target.value)} />
           </Field>
-          <Field label="Reviewer">
+          <Field label={m.judge.reviewer}>
             <input value={reviewer} onChange={e => setReviewer(e.target.value)} />
           </Field>
           {error && (
@@ -209,7 +209,7 @@ function Review({
               className="primary compact"
               disabled={busy || (score === '' && passed === '')}
             >
-              Save calibration
+              {m.judge.saveCalibration}
             </button>
             <button
               type="button"
@@ -217,7 +217,7 @@ function Review({
               disabled={busy}
               onClick={() => setEditing(false)}
             >
-              Cancel
+              {m.common.cancel}
             </button>
           </div>
         </form>
@@ -225,16 +225,20 @@ function Review({
 
       {history.length > 0 && (
         <div className="history-list">
-          <strong>Calibration history</strong>
+          <strong>{m.judge.calibrationHistory}</strong>
           {history.map(c => (
             <div className="history-entry" key={c.calibration_id}>
               <div>
-                <strong>{c.reviewer || 'Unnamed reviewer'}</strong>{' '}
+                <strong>{c.reviewer || m.judge.unnamedReviewer}</strong>{' '}
                 <span className="muted">{c.created_at}</span>
               </div>
               <div className="mono">
-                Score {num(c.original_score)} → {num(c.calibrated_score)} | Verdict{' '}
-                {verdict(c.original_passed)} → {verdict(c.calibrated_passed)}
+                {m.judge.historyDiff(
+                  num(c.original_score),
+                  num(c.calibrated_score),
+                  verdict(c.original_passed),
+                  verdict(c.calibrated_passed),
+                )}
               </div>
               {c.rationale && <p className="prose">{c.rationale}</p>}
             </div>

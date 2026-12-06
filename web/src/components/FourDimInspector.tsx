@@ -22,10 +22,10 @@ import {
   pct,
   printable,
   spanName,
-  spanTypeLabels,
   usd,
   useLoad,
 } from './shared'
+import { useI18n } from '../i18n'
 import type { NoteDraft } from './AnnotationPanel'
 
 type Annotate = (draft: NoteDraft) => void
@@ -40,6 +40,7 @@ function PagedText({
   read: PageReader
   children: (text: string | null, complete: boolean) => ReactNode
 }) {
+  const { m } = useI18n()
   const [page, setPage] = useState(initial)
   const [text, setText] = useState(initial.text)
   const [busy, setBusy] = useState(false)
@@ -50,9 +51,7 @@ function PagedText({
       {children(text, !page.truncated)}
       {page.truncated && (
         <div className="paging-bar">
-          <span>
-            Loaded {num(page.next_offset)} of {num(page.total_chars)} characters
-          </span>
+          <span>{m.inspector.loadedChars(num(page.next_offset), num(page.total_chars))}</span>
           <button
             type="button"
             className="compact"
@@ -72,7 +71,7 @@ function PagedText({
               }
             }}
           >
-            {busy ? 'Loading...' : 'Load more'}
+            {busy ? m.common.loading : m.common.loadMore}
           </button>
         </div>
       )}
@@ -107,13 +106,16 @@ function FieldBlock({
   initial: FieldPage
   read: PageReader
 }) {
+  const { m } = useI18n()
   return (
     <PagedText initial={initial} read={read}>
       {(text, complete) => (
         <div className="field-section">
           <div className="field-section-head">
             <h4>{title}</h4>
-            {text !== null && <CopyButton value={text} label={complete ? 'Copy' : 'Copy loaded'} />}
+            {text !== null && (
+              <CopyButton value={text} label={complete ? m.common.copy : m.common.copyLoaded} />
+            )}
           </div>
           <pre className="code-block">{formatText(text, complete)}</pre>
         </div>
@@ -123,21 +125,22 @@ function FieldBlock({
 }
 
 function Prompt({ d }: { d: SpanDetail }) {
-  const [view, setView] = useState<'Rendered' | 'Raw' | 'Turn diff'>('Rendered')
+  const { m } = useI18n()
+  const [view, setView] = useState<'rendered' | 'raw' | 'diff'>('rendered')
   const p = d.system_prompt
   const diff = p.diff
 
   return (
     <>
-      <div className="segmented" role="group" aria-label="System prompt view mode">
-        {(['Rendered', 'Raw', 'Turn diff'] as const).map(v => (
+      <div className="segmented" role="group" aria-label={m.inspector.promptViewAria}>
+        {(['rendered', 'raw', 'diff'] as const).map(v => (
           <button
             key={v}
             type="button"
             aria-pressed={view === v}
             onClick={() => setView(v)}
           >
-            {v}
+            {m.inspector.promptViews[v]}
           </button>
         ))}
       </div>
@@ -145,32 +148,32 @@ function Prompt({ d }: { d: SpanDetail }) {
       {p.inherited_from_uri && (
         <div className="callout info-callout">
           <span>
-            Inherited from <code className="mono">{p.inherited_from_uri}</code>
+            {m.inspector.inheritedFrom} <code className="mono">{p.inherited_from_uri}</code>
           </span>
         </div>
       )}
 
-      {view === 'Turn diff' ? (
+      {view === 'diff' ? (
         !diff ? (
-          <div className="empty-state">No preceding LLM prompt available for comparison.</div>
+          <div className="empty-state">{m.inspector.noPrecedingPrompt}</div>
         ) : diff.changed === null ? (
-          <p className="prose">{diff.reason}</p>
+          <p className="prose">{m.inspector.promptDiffReason(diff.reason)}</p>
         ) : (
           <>
             <div className="callout info-callout">
               <span>
-                Compared with <code className="mono">{diff.previous_uri}</code>
+                {m.inspector.comparedWith} <code className="mono">{diff.previous_uri}</code>
               </span>
             </div>
             {!diff.changed ? (
-              <p className="muted">No prompt changes since previous LLM call.</p>
+              <p className="muted">{m.inspector.noPromptChanges}</p>
             ) : (
               <PagedText
                 initial={diff}
                 read={async offset => {
                   const next = (await api.detail(d.meta.uri, offset)).system_prompt.diff
                   if (!next || next.changed === null) {
-                    throw new Error('The prompt comparison is no longer available.')
+                    throw new Error(m.inspector.promptDiffUnavailable)
                   }
                   return next
                 }}
@@ -203,15 +206,15 @@ function Prompt({ d }: { d: SpanDetail }) {
         <PagedText initial={p} read={offset => api.blob(p.ref!, offset)}>
           {text =>
             text === null ? (
-              <div className="empty-state">System prompt not observed for this span.</div>
-            ) : view === 'Raw' ? (
+              <div className="empty-state">{m.inspector.promptUnobserved}</div>
+            ) : view === 'raw' ? (
               <pre className="code-block">{text}</pre>
             ) : (
               <div className="markdown">
                 <Markdown
                   skipHtml
                   components={{
-                    img: ({ alt }) => <span>{alt || 'Image'}</span>,
+                    img: ({ alt }) => <span>{alt || m.inspector.markdownImageFallback}</span>,
                     a: ({ children }) => <span className="markdown-link">{children}</span>,
                   }}
                 >
@@ -227,6 +230,7 @@ function Prompt({ d }: { d: SpanDetail }) {
 }
 
 function RawBlob({ blobRef }: { blobRef: string }) {
+  const { m } = useI18n()
   const [opened, setOpened] = useState(false)
   const first = useLoad(opened ? blobRef : null, signal => api.blob(blobRef, 0, 16000, signal))
 
@@ -234,7 +238,7 @@ function RawBlob({ blobRef }: { blobRef: string }) {
     <div className="field-section">
       <div>
         <button type="button" className="compact" onClick={() => setOpened(!opened)}>
-          {opened ? 'Hide raw record' : 'Read full raw record'}
+          {opened ? m.inspector.hideRawRecord : m.inspector.readFullRawRecord}
         </button>
       </div>
       {opened &&
@@ -243,7 +247,7 @@ function RawBlob({ blobRef }: { blobRef: string }) {
             {text => <pre className="code-block">{text}</pre>}
           </PagedText>
         ) : (
-          <Notice {...first} loading="Loading raw blob..." />
+          <Notice {...first} loading={m.inspector.loadingRawBlob} />
         ))}
     </div>
   )
@@ -260,19 +264,21 @@ function MessageCard({
   uri: string
   annotate: Annotate
 }) {
+  const { m } = useI18n()
   const response = 'reasoning_content' in msg
   const thinking = response ? msg.reasoning_content : msg.thinking
   const [expanded, setExpanded] = useState(false)
   const content = printable(msg.content)
   const ref = useRef<HTMLPreElement>(null)
   const selection = useRef('')
-  const role = msg.role === null ? 'Unobserved role' : printable(msg.role)
-  const roleLabel = response ? `Response (${role})` : role.charAt(0).toUpperCase() + role.slice(1)
+  const rawRole = msg.role === null ? null : printable(msg.role)
+  const displayRole = rawRole === null ? m.inspector.unobservedRole : m.inspector.roleLabel(rawRole)
+  const roleLabel = response ? m.inspector.responseRole(displayRole) : displayRole
   const entryClass = response
     ? 'role-response'
-    : role === 'tool'
+    : rawRole === 'tool'
       ? 'role-tool'
-      : role === 'assistant'
+      : rawRole === 'assistant'
         ? 'role-assistant'
         : ''
 
@@ -300,7 +306,7 @@ function MessageCard({
           }
         >
           <Plus size={13} />
-          Annotate
+          {m.inspector.annotate}
         </button>
       </div>
 
@@ -311,27 +317,27 @@ function MessageCard({
       {content.length > 600 && (
         <div>
           <button type="button" className="compact quiet" onClick={() => setExpanded(!expanded)}>
-            {expanded ? 'Collapse message' : 'Expand full message'}
+            {expanded ? m.inspector.collapseMessage : m.inspector.expandMessage}
           </button>
         </div>
       )}
 
       {!response && msg.tool_call_id !== null && (
         <div className="muted">
-          Tool call ID: <code className="mono">{printable(msg.tool_call_id)}</code>
+          {m.inspector.toolCallId} <code className="mono">{printable(msg.tool_call_id)}</code>
         </div>
       )}
 
       {thinking !== null && (
         <details className="message-details">
-          <summary>Thinking / reasoning</summary>
+          <summary>{m.inspector.thinkingReasoning}</summary>
           <pre className="code-block">{printable(thinking)}</pre>
         </details>
       )}
 
       {msg.tool_calls !== null && (
         <details className="message-details">
-          <summary>Tool calls</summary>
+          <summary>{m.inspector.toolCalls}</summary>
           {(Array.isArray(msg.tool_calls) ? msg.tool_calls : [msg.tool_calls]).map((call, i) => (
             <pre className="code-block" key={i}>
               {printable(call)}
@@ -346,31 +352,32 @@ function MessageCard({
 }
 
 function Messages({ d, annotate }: { d: SpanDetail; annotate: Annotate }) {
+  const { m } = useI18n()
   const history = d.messages
   const response = d.response_message
 
   return (
     <div className="message-stream">
       <h3>
-        Message history <span className="count-text">{history.total_count}</span>
+        {m.inspector.messageHistory} <span className="count-text">{history.total_count}</span>
       </h3>
 
-      {history.items.map((m, i) => (
+      {history.items.map((mItem, i) => (
         <MessageCard
           key={i}
-          msg={m}
+          msg={mItem}
           path={'messages[' + i + ']'}
           uri={d.meta.uri}
           annotate={annotate}
         />
       ))}
 
-      {!history.total_count && <p className="muted">No recorded history items.</p>}
+      {!history.total_count && <p className="muted">{m.inspector.noHistoryItems}</p>}
 
       {history.truncated && (
         <div className="callout info-callout">
           <div>
-            <span>History preview truncated.</span>
+            <span>{m.inspector.historyTruncated}</span>
             {history.raw_blob_ref && (
               <div style={{ marginTop: 8 }}>
                 <RawBlob blobRef={history.raw_blob_ref} />
@@ -386,13 +393,16 @@ function Messages({ d, annotate }: { d: SpanDetail; annotate: Annotate }) {
 }
 
 function ToolUse({ d }: { d: SpanDetail }) {
+  const { m } = useI18n()
   const io = d.tool_io
-  const status =
+  const status: 'error' | 'ok' | 'unobserved' =
     io.is_error === true || d.meta.status === 'error' || d.meta.status === 'timeout'
-      ? 'Error'
+      ? 'error'
       : io.is_error === false
-        ? 'OK'
-        : 'Unobserved'
+        ? 'ok'
+        : 'unobserved'
+  const statusLabel =
+    status === 'ok' ? m.common.ok : status === 'error' ? m.common.error : m.common.unobserved
 
   const load = (
     page: BlobPage,
@@ -409,21 +419,21 @@ function ToolUse({ d }: { d: SpanDetail }) {
     <>
       <Facts
         items={[
-          ['Tool name', io.tool_name],
-          ['Call ID', io.call_id],
-          ['Duration', ms(d.meta.duration_ms)],
+          [m.inspector.toolName, io.tool_name],
+          [m.inspector.callId, io.call_id],
+          [m.inspector.duration, ms(d.meta.duration_ms)],
           [
-            'Status',
+            m.inspector.status,
             <span
               className={
-                status === 'OK'
+                status === 'ok'
                   ? 'delta-positive'
-                  : status === 'Error'
+                  : status === 'error'
                     ? 'delta-negative'
                     : 'muted'
               }
             >
-              {status}
+              {statusLabel}
             </span>,
           ],
         ]}
@@ -434,18 +444,18 @@ function ToolUse({ d }: { d: SpanDetail }) {
       )}
 
       <FieldBlock
-        title="Arguments"
+        title={m.inspector.arguments}
         initial={io.raw_arguments}
         read={offset => load(io.raw_arguments, offset, 'raw_arguments')}
       />
       <FieldBlock
-        title="Result"
+        title={m.inspector.result}
         initial={io.raw_result}
         read={offset => load(io.raw_result, offset, 'raw_result')}
       />
       {d.tools_schema.text !== null && (
         <FieldBlock
-          title="Tool schema"
+          title={m.inspector.toolSchema}
           initial={d.tools_schema}
           read={offset => load(d.tools_schema, offset, 'tools_schema')}
         />
@@ -455,6 +465,7 @@ function ToolUse({ d }: { d: SpanDetail }) {
 }
 
 function Traceback({ uri, initial, limit }: { uri: string; initial: string; limit: number }) {
+  const { m } = useI18n()
   const [trace, setTrace] = useState(initial)
   const [offset, setOffset] = useState(limit)
   const [more, setMore] = useState(Array.from(initial).length >= limit)
@@ -466,9 +477,12 @@ function Traceback({ uri, initial, limit }: { uri: string; initial: string; limi
       <div className="field-section-head">
         <h4>
           <TriangleAlert size={15} />
-          Error traceback
+          {m.inspector.errorTraceback}
         </h4>
-        <CopyButton value={trace} label={more ? 'Copy loaded' : 'Copy traceback'} />
+        <CopyButton
+          value={trace}
+          label={more ? m.common.copyLoaded : m.inspector.copyTraceback}
+        />
       </div>
       <pre>{trace}</pre>
       {more && (
@@ -492,7 +506,7 @@ function Traceback({ uri, initial, limit }: { uri: string; initial: string; limi
               }
             }}
           >
-            {busy ? 'Loading...' : 'Load more'}
+            {busy ? m.common.loading : m.common.loadMore}
           </button>
         </div>
       )}
@@ -506,13 +520,14 @@ function Traceback({ uri, initial, limit }: { uri: string; initial: string; limi
 }
 
 function NetworkUsage({ d }: { d: SpanDetail }) {
+  const { m } = useI18n()
   const n = d.network_usage
   const tokens = [
-    ['Input', n.input_tokens],
-    ['Cached input', n.cached_input_tokens],
-    ['Cache write', n.cache_write_tokens],
-    ['Output', n.output_tokens],
-    ['Reasoning', n.reasoning_tokens],
+    [m.inspector.tokenInput, n.input_tokens],
+    [m.inspector.tokenCachedInput, n.cached_input_tokens],
+    [m.inspector.tokenCacheWrite, n.cache_write_tokens],
+    [m.inspector.tokenOutput, n.output_tokens],
+    [m.inspector.tokenReasoning, n.reasoning_tokens],
   ] as const
   const largest = Math.max(1, ...tokens.map(([, v]) => v ?? 0))
 
@@ -520,7 +535,7 @@ function NetworkUsage({ d }: { d: SpanDetail }) {
   // An oversized header map is a text fragment, which cannot be safely masked by key.
   const headers =
     typeof n.request_headers === 'string'
-      ? 'Header preview truncated'
+      ? m.inspector.headerPreviewTruncated
       : n.request_headers &&
         Object.fromEntries(
           Object.entries(n.request_headers).map(([name, value]) => [
@@ -537,11 +552,11 @@ function NetworkUsage({ d }: { d: SpanDetail }) {
     <>
       <Facts
         items={[
-          ['Endpoint', n.endpoint],
-          ['Requested model', n.model],
-          ['Response model', n.response_model],
+          [m.inspector.endpoint, n.endpoint],
+          [m.inspector.requestedModel, n.model],
+          [m.inspector.responseModel, n.response_model],
           [
-            'HTTP status',
+            m.inspector.httpStatus,
             <span
               className={
                 n.http_status === null
@@ -554,19 +569,24 @@ function NetworkUsage({ d }: { d: SpanDetail }) {
               {num(n.http_status)}
             </span>,
           ],
-          ['Response received', n.response_received === null ? '-' : String(n.response_received)],
-          ['Retry attempt', num(n.retry_attempt)],
-          ['TTFT', ms(n.ttft_ms)],
-          ['Generation', ms(n.generation_ms)],
-          ['Total duration', ms(n.duration_ms)],
-          ['Provider cost', usd(n.provider_cost_usd)],
+          [
+            m.inspector.responseReceived,
+            n.response_received === null ? '-' : n.response_received ? m.common.yes : m.common.no,
+          ],
+          [m.inspector.retryAttempt, num(n.retry_attempt)],
+          [m.inspector.ttft, ms(n.ttft_ms)],
+          [m.inspector.generation, ms(n.generation_ms)],
+          [m.inspector.totalDuration, ms(n.duration_ms)],
+          [m.inspector.providerCost, usd(n.provider_cost_usd)],
         ]}
       />
 
       <div className="field-section">
         <div className="field-section-head">
-          <h3>Token and cache breakdown</h3>
-          <span className="count-text tabular">Cache hit rate: {pct(n.cache_hit_rate)}</span>
+          <h3>{m.inspector.tokenBreakdown}</h3>
+          <span className="count-text tabular">
+            {m.inspector.cacheHitRate(pct(n.cache_hit_rate))}
+          </span>
         </div>
         <div className="token-chart">
           {tokens.map(([k, v]) => (
@@ -585,9 +605,9 @@ function NetworkUsage({ d }: { d: SpanDetail }) {
 
       {(
         [
-          ['Sampling parameters', n.sampling_params],
-          ['Request headers (redacted)', headers],
-          ['Raw error', n.raw_error],
+          [m.inspector.samplingParams, n.sampling_params],
+          [m.inspector.requestHeadersRedacted, headers],
+          [m.inspector.rawError, n.raw_error],
         ] as const
       ).map(([k, v]) => (
         <div className="field-section" key={k}>
@@ -599,41 +619,46 @@ function NetworkUsage({ d }: { d: SpanDetail }) {
   )
 }
 
+type InspectorTab = 'system_prompt' | 'messages' | 'tool_use' | 'network_usage' | 'extra'
+
 export default function FourDimInspector({ span, annotate }: { span: Span; annotate: Annotate }) {
+  const { m } = useI18n()
   const extra = span.span_type !== 'llm_call' && span.span_type !== 'tool_call'
-  const [tab, setTab] = useState(
-    extra ? 'Extra' : span.span_type === 'tool_call' ? 'Tool use' : 'System prompt',
+  const [tab, setTab] = useState<InspectorTab>(
+    extra ? 'extra' : span.span_type === 'tool_call' ? 'tool_use' : 'system_prompt',
   )
   const data = useLoad(span.uri, signal => api.detail(span.uri, 0, 16000, signal))
   const d = data.data
 
-  const tabs = [
-    'System prompt',
-    'Messages',
-    'Tool use',
-    'Network & usage',
-    ...(extra ? ['Extra'] : []),
-  ] as const
+  const tabs: InspectorTab[] = [
+    'system_prompt',
+    'messages',
+    'tool_use',
+    'network_usage',
+    ...(extra ? (['extra'] as const) : []),
+  ]
+  const extraLabel = m.inspector.extraPayload(m.spanTypes[span.span_type])
 
   return (
-    <section className="sheet" aria-label="Span inspector">
+    <section className="sheet" aria-label={m.inspector.aria}>
       <div className="inspector-top">
         <div className="inspector-title-row">
           <h2>
-            {spanName(span)}
+            {spanName(span, m.spanTypes)}
             <span className="count-text">
-              {spanTypeLabels[span.span_type]} · Turn {span.turn_idx} · {ms(span.duration_ms)}
+              {m.spanTypes[span.span_type]} · {m.common.turn(span.turn_idx)} ·{' '}
+              {ms(span.duration_ms)}
             </span>
           </h2>
           <div className="inspector-actions">
-            <CopyButton value={span.uri} label="Copy URI" />
+            <CopyButton value={span.uri} label={m.common.copyUri} />
             <button
               type="button"
               className="primary compact"
               onClick={() => annotate({ uri: span.uri })}
             >
               <Plus size={14} />
-              Annotate
+              {m.inspector.annotate}
             </button>
           </div>
         </div>
@@ -642,7 +667,7 @@ export default function FourDimInspector({ span, annotate }: { span: Span; annot
         </div>
       </div>
 
-      <div className="underline-tabs" role="tablist" aria-label="Span detail dimensions">
+      <div className="underline-tabs" role="tablist" aria-label={m.inspector.dimensionsAria}>
         {tabs.map(v => (
           <button
             key={v}
@@ -651,25 +676,25 @@ export default function FourDimInspector({ span, annotate }: { span: Span; annot
             aria-selected={tab === v}
             onClick={() => setTab(v)}
           >
-            {v === 'Extra' ? `${spanTypeLabels[span.span_type]} payload` : v}
+            {v === 'extra' ? extraLabel : m.inspector.tabs[v]}
           </button>
         ))}
       </div>
 
       <div className="inspector-body">
         {!d ? (
-          <Notice {...data} loading="Loading span details..." />
-        ) : tab === 'System prompt' ? (
+          <Notice {...data} loading={m.inspector.loadingDetails} />
+        ) : tab === 'system_prompt' ? (
           <Prompt d={d} />
-        ) : tab === 'Messages' ? (
+        ) : tab === 'messages' ? (
           <Messages d={d} annotate={annotate} />
-        ) : tab === 'Tool use' ? (
+        ) : tab === 'tool_use' ? (
           <ToolUse d={d} />
-        ) : tab === 'Network & usage' ? (
+        ) : tab === 'network_usage' ? (
           <NetworkUsage d={d} />
         ) : (
           <div className="field-section">
-            <h3>{spanTypeLabels[span.span_type]} payload</h3>
+            <h3>{extraLabel}</h3>
             <pre className="code-block">{printable(d.extra)}</pre>
           </div>
         )}

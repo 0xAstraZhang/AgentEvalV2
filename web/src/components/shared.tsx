@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { AlertCircle, Check, Copy, LoaderCircle, X } from 'lucide-react'
 import type { Interval, Json, Outcome, Span, SpanKind } from '../api/types'
+import { useI18n } from '../i18n'
 
 export const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
@@ -22,25 +23,8 @@ export const signed = (v: number | null, precision = 2) =>
 export const formatInterval = (interval: Interval, fmt: (v: number | null) => string) =>
   interval[0] === null && interval[1] === null ? '-' : `[${fmt(interval[0])}, ${fmt(interval[1])}]`
 
-export const outcomeLabels: Record<Outcome, string> = {
-  PASS: 'Pass',
-  FAIL: 'Fail',
-  TIMEOUT: 'Timeout',
-  ERROR: 'Error',
-  UNSCORED: 'Unscored',
-}
-
-export const spanTypeLabels: Record<SpanKind, string> = {
-  llm_call: 'LLM call',
-  tool_call: 'Tool call',
-  retrieval: 'Retrieval',
-  subagent: 'Subagent',
-  user_sim: 'User sim',
-  guardrail: 'Guardrail',
-}
-
-export const spanName = (span: Span) =>
-  span.tool_name || span.model || spanTypeLabels[span.span_type]
+export const spanName = (span: Span, spanTypes: Record<SpanKind, string>) =>
+  span.tool_name || span.model || spanTypes[span.span_type]
 
 export type OpenReader = (run: string, trial: string, span?: string) => void
 
@@ -72,19 +56,20 @@ export function useLoad<T>(key: string | null, read: (signal: AbortSignal) => Pr
 export function Notice({
   error,
   retry,
-  loading = 'Loading...',
+  loading,
 }: {
   error?: string
   retry?: () => void
   loading?: string
 }) {
+  const { m } = useI18n()
   return (
     <div className={'notice ' + (error ? 'error' : '')} role={error ? 'alert' : 'status'}>
       {error ? <AlertCircle size={16} /> : <LoaderCircle size={16} className="spin" />}
-      <span>{error || loading}</span>
+      <span>{error || loading || m.common.loading}</span>
       {error && retry && (
         <button className="compact" onClick={retry}>
-          Retry
+          {m.common.retry}
         </button>
       )}
     </div>
@@ -92,22 +77,30 @@ export function Notice({
 }
 
 export function OutcomeBadge({ value }: { value: Outcome | null }) {
+  const { m } = useI18n()
   if (!value) return <span className="muted">-</span>
   return (
     <span className={'status-pill tone-' + value}>
       <i className="status-dot" />
-      {outcomeLabels[value]}
+      {m.outcomes[value]}
     </span>
   )
 }
 
-export function CopyButton({ value, label = 'Copy' }: { value: string; label?: string }) {
-  const [state, setState] = useState('')
+export function CopyButton({ value, label }: { value: string; label?: string }) {
+  const { m } = useI18n()
+  const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle')
   useEffect(() => {
-    if (!state) return
-    const timer = window.setTimeout(() => setState(''), 2000)
+    if (state === 'idle') return
+    const timer = window.setTimeout(() => setState('idle'), 2000)
     return () => clearTimeout(timer)
   }, [state])
+  const text =
+    state === 'copied'
+      ? m.common.copied
+      : state === 'failed'
+        ? m.common.copyFailed
+        : (label ?? m.common.copy)
   return (
     <button
       type="button"
@@ -115,14 +108,14 @@ export function CopyButton({ value, label = 'Copy' }: { value: string; label?: s
       onClick={async () => {
         try {
           await navigator.clipboard.writeText(value)
-          setState('Copied')
+          setState('copied')
         } catch {
-          setState('Copy failed')
+          setState('failed')
         }
       }}
     >
-      {state === 'Copied' ? <Check size={14} /> : <Copy size={14} />}
-      {state || label}
+      {state === 'copied' ? <Check size={14} /> : <Copy size={14} />}
+      {text}
     </button>
   )
 }
@@ -136,6 +129,7 @@ export function Modal({
   onClose: () => void
   children: ReactNode
 }) {
+  const { m } = useI18n()
   const ref = useRef<HTMLDialogElement>(null)
   const titleId = useId()
   useEffect(() => {
@@ -154,7 +148,12 @@ export function Modal({
     >
       <div className="modal-header">
         <h2 id={titleId}>{title}</h2>
-        <button type="button" className="quiet icon-only" aria-label="Close dialog" onClick={onClose}>
+        <button
+          type="button"
+          className="quiet icon-only"
+          aria-label={m.common.closeDialog}
+          onClick={onClose}
+        >
           <X size={16} />
         </button>
       </div>

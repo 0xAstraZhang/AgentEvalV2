@@ -20,25 +20,15 @@ import {
   Notice,
   num,
   OutcomeBadge,
-  outcomeLabels,
   pct,
   usd,
   useLoad,
   type OpenReader,
 } from './shared'
+import { useI18n } from '../i18n'
 import BadcaseExportModal from './BadcaseExportModal'
 
 const pageSize = 25
-
-const sortLabels: Record<(typeof sortKeys)[number], string> = {
-  trial_id: 'Trial ID',
-  outcome: 'Outcome',
-  duration_ms: 'Duration',
-  total_tokens: 'Tokens',
-  tool_error_count: 'Tool errors',
-  cache_hit_rate: 'Cache hit',
-  judge_score: 'Judge score',
-}
 
 export default function RunDashboard({
   run,
@@ -49,6 +39,7 @@ export default function RunDashboard({
   revision: number
   openReader: OpenReader
 }) {
+  const { m } = useI18n()
   const summary = useLoad(JSON.stringify([run, revision]), signal => api.summary(run, signal))
   const [filters, setFilters] = useState<TrialFilters>({})
   const [search, setSearch] = useState('')
@@ -82,7 +73,7 @@ export default function RunDashboard({
     setOffset(0)
   }
 
-  if (!summary.data) return <Notice {...summary} loading="Loading run summary..." />
+  if (!summary.data) return <Notice {...summary} loading={m.dashboard.loadingSummary} />
 
   const { summary: s, run: meta, facets } = summary.data
   const p = s.partial_trials
@@ -134,59 +125,61 @@ export default function RunDashboard({
                 {meta.git_commit}
               </span>
             )}
-            <span className="tabular">
-              {num(total)} {total === 1 ? 'trial' : 'trials'}
-            </span>
+            <span className="tabular">{m.common.trialsCount(total)}</span>
           </div>
         </div>
       </div>
 
-      <section className="sheet metrics-ledger" aria-label="Run summary metrics">
+      <section className="sheet metrics-ledger" aria-label={m.dashboard.metricsAria}>
         <article className="metric-cell primary-metric">
-          <div className="metric-label">Pass rate</div>
+          <div className="metric-label">{m.dashboard.passRate}</div>
           <div className="metric-value">{pct(s.pass_rate)}</div>
           <div className="metric-sub tabular">
-            {s.outcomes.PASS} passed of {s.scored_trials} scored
-            {s.infra_excluded > 0 ? ` (${s.infra_excluded} infra excluded)` : ''}
+            {m.dashboard.passedOfScored(s.outcomes.PASS, s.scored_trials, s.infra_excluded)}
           </div>
-          <div className="metric-foot">Wilson 95% CI {formatInterval(s.wilson_ci_95, pct)}</div>
+          <div className="metric-foot">
+            {m.dashboard.wilsonCi(formatInterval(s.wilson_ci_95, pct))}
+          </div>
         </article>
 
         <article className="metric-cell">
-          <div className="metric-label">Latency P50</div>
+          <div className="metric-label">{m.dashboard.latencyP50}</div>
           <div className="metric-value">{ms(s.duration_ms.p50)}</div>
-          <div className="metric-sub tabular">P95 {ms(s.duration_ms.p95)}</div>
+          <div className="metric-sub tabular">{m.dashboard.p95(ms(s.duration_ms.p95))}</div>
           <div className="metric-foot">
-            {s.duration_ms.observed} / {s.duration_ms.total} complete trials observed
+            {m.dashboard.completeObserved(s.duration_ms.observed, s.duration_ms.total)}
           </div>
         </article>
 
         <article className="metric-cell">
-          <div className="metric-label">Exact tokens P50</div>
+          <div className="metric-label">{m.dashboard.exactTokensP50}</div>
           <div className="metric-value">{num(s.total_tokens.p50)}</div>
-          <div className="metric-sub tabular">P95 {num(s.total_tokens.p95)}</div>
+          <div className="metric-sub tabular">{m.dashboard.p95(num(s.total_tokens.p95))}</div>
           <div className="metric-foot">
-            {s.total_tokens.observed} observed, {s.total_tokens.incomplete_token_trials} incomplete
+            {m.dashboard.tokensObserved(
+              s.total_tokens.observed,
+              s.total_tokens.incomplete_token_trials,
+            )}
           </div>
         </article>
 
         <article className="metric-cell">
-          <div className="metric-label">Cache hit mean</div>
+          <div className="metric-label">{m.dashboard.cacheHitMean}</div>
           <div className="metric-value">{pct(s.cache_hit_rate.mean)}</div>
-          <div className="metric-sub">Cached / input tokens</div>
+          <div className="metric-sub">{m.dashboard.cachedOverInput}</div>
           <div className="metric-foot">
-            {s.cache_hit_rate.observed} / {s.cache_hit_rate.total} complete trials observed
+            {m.dashboard.completeObserved(s.cache_hit_rate.observed, s.cache_hit_rate.total)}
           </div>
         </article>
       </section>
 
-      <section className="sheet overview-strip" aria-label="Outcomes and judge accounting">
+      <section className="sheet overview-strip" aria-label={m.dashboard.overviewAria}>
         <div className="overview-section">
           <div className="overview-title">
-            <h3>Outcome distribution</h3>
-            <span className="count-text">Complete trials</span>
+            <h3>{m.dashboard.outcomeDistribution}</h3>
+            <span className="count-text">{m.dashboard.completeTrials}</span>
           </div>
-          <div className="distribution-bar" role="img" aria-label="Outcome proportions">
+          <div className="distribution-bar" role="img" aria-label={m.dashboard.outcomeProportionsAria}>
             {outcomes
               .filter(o => s.outcomes[o] > 0)
               .map(o => (
@@ -194,7 +187,7 @@ export default function RunDashboard({
                   key={o}
                   className={'tone-' + o}
                   style={{ flex: s.outcomes[o] }}
-                  title={`${outcomeLabels[o]}: ${s.outcomes[o]}`}
+                  title={m.dashboard.outcomeTooltip(m.outcomes[o], s.outcomes[o])}
                 />
               ))}
           </div>
@@ -202,7 +195,7 @@ export default function RunDashboard({
             {outcomes.map(o => (
               <span key={o} className="legend-item">
                 <i className={'status-dot tone-' + o} />
-                <span>{outcomeLabels[o]}</span>
+                <span>{m.outcomes[o]}</span>
                 <strong>{s.outcomes[o]}</strong>
               </span>
             ))}
@@ -211,24 +204,24 @@ export default function RunDashboard({
 
         <div className="overview-section">
           <div className="overview-title">
-            <h3>Judge accounting</h3>
-            <span className="count-text">LLM judges</span>
+            <h3>{m.dashboard.judgeAccounting}</h3>
+            <span className="count-text">{m.dashboard.llmJudges}</span>
           </div>
           <dl className="inline-kv">
             <div>
-              <dt>Grades</dt>
+              <dt>{m.dashboard.grades}</dt>
               <dd>{num(j.grades_count)}</dd>
             </div>
             <div>
-              <dt>Input tokens</dt>
+              <dt>{m.dashboard.inputTokens}</dt>
               <dd>{num(j.judge_input_tokens)}</dd>
             </div>
             <div>
-              <dt>Output tokens</dt>
+              <dt>{m.dashboard.outputTokens}</dt>
               <dd>{num(j.judge_output_tokens)}</dd>
             </div>
             <div>
-              <dt>Cost</dt>
+              <dt>{m.dashboard.cost}</dt>
               <dd>{usd(j.judge_cost_usd)}</dd>
             </div>
           </dl>
@@ -240,13 +233,13 @@ export default function RunDashboard({
           <div className="callout-main">
             <TriangleAlert size={16} />
             <div>
-              <strong>
-                {p.count} partial {p.count === 1 ? 'trial' : 'trials'} isolated from headline
-                metrics
-              </strong>
+              <strong>{m.dashboard.partialIsolated(p.count)}</strong>
               <span className="callout-sub tabular">
-                Observed lower bounds: {num(p.observed_spans_lower_bound)} spans,{' '}
-                {num(p.observed_tokens_lower_bound)} tokens, {ms(p.observed_duration_ms_lower_bound)}
+                {m.dashboard.partialLowerBounds(
+                  num(p.observed_spans_lower_bound),
+                  num(p.observed_tokens_lower_bound),
+                  ms(p.observed_duration_ms_lower_bound),
+                )}
               </span>
             </div>
           </div>
@@ -255,7 +248,7 @@ export default function RunDashboard({
             className="compact"
             onClick={() => change({ partial: true })}
           >
-            View partial
+            {m.dashboard.viewPartial}
             <ArrowRight size={13} />
           </button>
         </div>
@@ -264,15 +257,13 @@ export default function RunDashboard({
       <section className="sheet">
         <div className="sheet-header">
           <h2>
-            Trial explorer
-            <span className="count-text">
-              {data ? `${num(data.total)} ${data.total === 1 ? 'trial' : 'trials'}` : '...'}
-            </span>
+            {m.dashboard.trialExplorer}
+            <span className="count-text">{data ? m.common.trialsCount(data.total) : '...'}</span>
           </h2>
           {hasAnyFilter && (
             <button type="button" className="quiet compact" onClick={clear}>
               <X size={14} />
-              Clear filters
+              {m.dashboard.clearFilters}
             </button>
           )}
         </div>
@@ -282,21 +273,21 @@ export default function RunDashboard({
             <div className="search-input">
               <Search size={15} />
               <input
-                aria-label="Full-text search"
+                aria-label={m.dashboard.searchAria}
                 type="search"
-                placeholder="Search trace content..."
+                placeholder={m.dashboard.searchPlaceholder}
                 value={search}
                 onChange={e => setSearch(e.target.value)}
               />
             </div>
 
-            <div className="segmented" role="group" aria-label="Filter by outcome">
+            <div className="segmented" role="group" aria-label={m.dashboard.filterByOutcomeAria}>
               <button
                 type="button"
                 aria-pressed={chosen.length === 0}
                 onClick={() => change({ outcome: undefined })}
               >
-                All
+                {m.common.all}
               </button>
               {outcomes.map(o => (
                 <button
@@ -307,7 +298,7 @@ export default function RunDashboard({
                   onClick={() => toggleOutcome(o)}
                 >
                   <i className={'status-dot tone-' + o} />
-                  {outcomeLabels[o]}
+                  {m.outcomes[o]}
                 </button>
               ))}
             </div>
@@ -319,29 +310,29 @@ export default function RunDashboard({
               onClick={() => setAdvanced(v => !v)}
             >
               <SlidersHorizontal size={14} />
-              Filters{advancedCount > 0 ? ` (${advancedCount})` : ''}
+              {m.dashboard.filtersButton(advancedCount)}
             </button>
 
             <div className="sort-group">
               <select
-                aria-label="Sort trials by"
+                aria-label={m.dashboard.sortByAria}
                 value={filters.sort_by ?? 'trial_id'}
                 onChange={e => change({ sort_by: e.target.value as TrialFilters['sort_by'] })}
               >
                 {sortKeys.map(k => (
                   <option key={k} value={k}>
-                    Sort: {sortLabels[k]}
+                    {m.dashboard.sortOption(m.sortLabels[k])}
                   </option>
                 ))}
               </select>
               <button
                 type="button"
                 className="compact"
-                aria-label="Toggle sort direction"
+                aria-label={m.dashboard.toggleSortDirAria}
                 onClick={() => change({ sort_dir: filters.sort_dir === 'desc' ? 'asc' : 'desc' })}
               >
                 {filters.sort_dir === 'desc' ? <ArrowDown size={14} /> : <ArrowUp size={14} />}
-                {filters.sort_dir === 'desc' ? 'Desc' : 'Asc'}
+                {filters.sort_dir === 'desc' ? m.dashboard.desc : m.dashboard.asc}
               </button>
             </div>
           </div>
@@ -350,14 +341,14 @@ export default function RunDashboard({
 
           {s.top_errors.length > 0 && (
             <div className="error-strip">
-              <span className="error-strip-label">Top errors</span>
+              <span className="error-strip-label">{m.dashboard.topErrors}</span>
               {s.top_errors.map(e => (
                 <button
                   key={e.error_signature}
                   type="button"
                   aria-pressed={filters.tool_error_sig === e.error_signature}
                   className="sig-link"
-                  title={`${e.trials} affected ${e.trials === 1 ? 'trial' : 'trials'}`}
+                  title={m.dashboard.affectedTrials(e.trials)}
                   onClick={() =>
                     change({
                       tool_error_sig:
@@ -376,7 +367,7 @@ export default function RunDashboard({
         </div>
 
         {!data ? (
-          <Notice {...page} loading="Loading trials..." />
+          <Notice {...page} loading={m.dashboard.loadingTrials} />
         ) : (
           <>
             <div className="table-wrap">
@@ -386,7 +377,7 @@ export default function RunDashboard({
                     <th style={{ width: 42 }}>
                       <input
                         type="checkbox"
-                        aria-label="Select all trials on this page"
+                        aria-label={m.dashboard.selectAllPageAria}
                         checked={allSelected}
                         onChange={() =>
                           setSelected(old =>
@@ -397,14 +388,14 @@ export default function RunDashboard({
                         }
                       />
                     </th>
-                    <th>Trial / task</th>
-                    <th>Outcome</th>
-                    <th className="num">Duration</th>
-                    <th className="num">Tokens</th>
-                    <th className="num">Cache hit</th>
-                    <th className="num">Tool errors</th>
-                    <th className="num">Judge</th>
-                    <th style={{ width: 32 }} aria-label="Open" />
+                    <th>{m.dashboard.colTrialTask}</th>
+                    <th>{m.dashboard.colOutcome}</th>
+                    <th className="num">{m.dashboard.colDuration}</th>
+                    <th className="num">{m.dashboard.colTokens}</th>
+                    <th className="num">{m.dashboard.colCacheHit}</th>
+                    <th className="num">{m.dashboard.colToolErrors}</th>
+                    <th className="num">{m.dashboard.colJudge}</th>
+                    <th style={{ width: 32 }} aria-label={m.common.open} />
                   </tr>
                 </thead>
                 <tbody>
@@ -417,7 +408,7 @@ export default function RunDashboard({
                       <td onClick={e => e.stopPropagation()}>
                         <input
                           type="checkbox"
-                          aria-label={'Select ' + t.trial_id}
+                          aria-label={m.dashboard.selectTrialAria(t.trial_id)}
                           checked={selected.includes(t.trial_id)}
                           onChange={() =>
                             setSelected(old =>
@@ -443,7 +434,7 @@ export default function RunDashboard({
                       </td>
                       <td>
                         <OutcomeBadge value={t.outcome} />
-                        {t.partial && <span className="partial-flag">Partial</span>}
+                        {t.partial && <span className="partial-flag">{m.common.partial}</span>}
                       </td>
                       <td className="num mono">{ms(t.duration_ms)}</td>
                       <td className="num mono">{num(t.total_tokens)}</td>
@@ -463,10 +454,10 @@ export default function RunDashboard({
 
             {!data.items.length && (
               <div className="empty-state">
-                <span>No matching trials.</span>
+                <span>{m.dashboard.noMatchingTrials}</span>
                 {hasAnyFilter && (
                   <button type="button" className="compact" onClick={clear}>
-                    Clear filters
+                    {m.dashboard.clearFilters}
                   </button>
                 )}
               </div>
@@ -474,28 +465,31 @@ export default function RunDashboard({
 
             <div className="table-footer">
               <span className="tabular">
-                {data.total ? `${offset + 1}-${Math.min(offset + data.limit, data.total)}` : '0'} of{' '}
-                {num(data.total)} trials
+                {m.dashboard.showingRange(
+                  offset + 1,
+                  Math.min(offset + data.limit, data.total),
+                  data.total,
+                )}
               </span>
               <div className="pager-actions">
                 <button
                   type="button"
                   className="compact"
-                  aria-label="Previous page"
+                  aria-label={m.dashboard.prevPageAria}
                   disabled={!offset}
                   onClick={() => setOffset(offset - pageSize)}
                 >
                   <ChevronLeft size={14} />
-                  Prev
+                  {m.dashboard.prev}
                 </button>
                 <button
                   type="button"
                   className="compact"
-                  aria-label="Next page"
+                  aria-label={m.dashboard.nextPageAria}
                   disabled={offset + pageSize >= data.total}
                   onClick={() => setOffset(offset + pageSize)}
                 >
-                  Next
+                  {m.dashboard.next}
                   <ChevronRight size={14} />
                 </button>
               </div>
@@ -505,15 +499,13 @@ export default function RunDashboard({
       </section>
 
       {selected.length > 0 && (
-        <div className="batch-bar" role="region" aria-label="Selected trials actions">
-          <span className="tabular">
-            <strong>{selected.length}</strong> {selected.length === 1 ? 'trial' : 'trials'} selected
-          </span>
+        <div className="batch-bar" role="region" aria-label={m.dashboard.batchActionsAria}>
+          <span className="tabular">{m.dashboard.selectedCount(selected.length)}</span>
           <button type="button" className="compact" onClick={() => setSelected([])}>
-            Clear
+            {m.common.clear}
           </button>
           <button type="button" className="primary compact" onClick={() => setExporting(true)}>
-            Export badcases ({selected.length})
+            {m.dashboard.exportBadcasesCount(selected.length)}
           </button>
         </div>
       )}
@@ -534,27 +526,35 @@ function AdvancedFilters({
   filters: TrialFilters
   change: (values: Partial<TrialFilters>) => void
 }) {
+  const { m } = useI18n()
   return (
     <div className="filter-band">
       {(['partial', 'annotated'] as const).map(key => (
-        <Field key={key} label={key === 'partial' ? 'Completion' : 'Annotations'}>
+        <Field
+          key={key}
+          label={key === 'partial' ? m.dashboard.advCompletion : m.dashboard.advAnnotations}
+        >
           <select
             value={String(f[key] ?? '')}
             onChange={e =>
               change({ [key]: e.target.value === '' ? undefined : e.target.value === 'true' })
             }
           >
-            <option value="">All</option>
-            <option value="false">{key === 'partial' ? 'Complete' : 'Unannotated'}</option>
-            <option value="true">{key === 'partial' ? 'Partial' : 'Annotated'}</option>
+            <option value="">{m.common.all}</option>
+            <option value="false">
+              {key === 'partial' ? m.dashboard.advComplete : m.dashboard.advUnannotated}
+            </option>
+            <option value="true">
+              {key === 'partial' ? m.dashboard.advPartial : m.dashboard.advAnnotated}
+            </option>
           </select>
         </Field>
       ))}
       {(
         [
-          ['rubric_dim', 'Rubric dimension', facets.rubric_dimensions],
-          ['tool_error_sig', 'Error signature', facets.error_signatures],
-          ['tag', 'Annotation tag', facets.annotation_tags],
+          ['rubric_dim', m.dashboard.advRubricDim, facets.rubric_dimensions],
+          ['tool_error_sig', m.dashboard.advErrorSig, facets.error_signatures],
+          ['tag', m.dashboard.advTag, facets.annotation_tags],
         ] as const
       ).map(([key, label, values]) => (
         <Field key={key} label={label}>
@@ -562,7 +562,7 @@ function AdvancedFilters({
             value={f[key] ?? ''}
             onChange={e => change({ [key]: e.target.value || undefined })}
           >
-            <option value="">All</option>
+            <option value="">{m.common.all}</option>
             {values.map(v => (
               <option key={v} value={v}>
                 {v}
@@ -573,10 +573,10 @@ function AdvancedFilters({
       ))}
       {(
         [
-          ['min_score', 'Min score'],
-          ['max_score', 'Max score'],
-          ['min_duration_ms', 'Min duration (ms)'],
-          ['min_cache_hit_rate', 'Min cache hit (0 to 1)'],
+          ['min_score', m.dashboard.advMinScore],
+          ['max_score', m.dashboard.advMaxScore],
+          ['min_duration_ms', m.dashboard.advMinDuration],
+          ['min_cache_hit_rate', m.dashboard.advMinCacheHit],
         ] as const
       ).map(([key, label]) => (
         <Field key={key} label={label}>
@@ -585,7 +585,7 @@ function AdvancedFilters({
             step="any"
             min={key === 'min_duration_ms' || key === 'min_cache_hit_rate' ? 0 : undefined}
             max={key === 'min_cache_hit_rate' ? 1 : undefined}
-            placeholder="Any"
+            placeholder={m.common.any}
             value={f[key] ?? ''}
             onChange={e =>
               change({

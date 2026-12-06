@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "agenteval"
 version = "0.1.0"
 description = "Domain-agnostic agent evaluation and trajectory attribution infrastructure for both LLM analysts and human engineers."
-readme = "AgentEval-PRD.md"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "click>=8.1.7",

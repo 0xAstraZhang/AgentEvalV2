@@ -209,9 +209,25 @@ export interface Span extends SpanBase, Usage {
   preview?: SpanPreview
 }
 export interface Turn { turn_idx: number; spans: Span[] }
+export interface InitialSystemPrompt {
+  ref: S
+  span_uri: S
+  preview: S
+  has_more: boolean
+}
+export interface ToolDefinition {
+  name: string
+  description: S
+  parameters: Json
+  raw: Json
+  raw_text: S
+  truncated: boolean
+  inherited_from_uri: S
+}
 export interface Waterfall {
   trial: Trial & { triage: Triage };
   timeline: { origin_iso: S; total_duration_ms: number }
+  initial_system_prompt?: InitialSystemPrompt
   turns: Turn[];
   grades: Grade[];
   annotations: Annotation[]
@@ -235,9 +251,9 @@ export interface ResponseMessage extends MessageFields {
   raw_blob_ref: S
 }
 export interface SpanDetail {
-  meta: SpanBase & { run_id: string; trial_id: string }
+  meta: SpanBase & { run_id: string; trial_id: string; parent_span_uri?: S }
   system_prompt: BlobPage & { inherited_from_uri: S; diff: PromptDiff | null }
-  tools_schema: FieldPage
+  tools_schema: FieldPage & { inherited_from_uri?: S }
   messages: { items: Message[]; total_count: number; truncated: boolean; raw_blob_ref: S }
   response_message: ResponseMessage
   tool_io: {
@@ -246,6 +262,7 @@ export interface SpanDetail {
     is_error: B;
     error_type: S;
     error_traceback: S
+    tool_definition?: ToolDefinition | null
     raw_arguments: FieldPage;
     raw_result: FieldPage
   }
@@ -254,12 +271,15 @@ export interface SpanDetail {
     response_received: B;
     ttft_ms: N;
     generation_ms: N;
+    generation_tps?: N;
+    total_tps?: N;
     duration_ms: N;
     cache_hit_rate: N
     sampling_params: JsonObject | string | null;
     request_headers: Record<string, string> | string | null;
     raw_error: JsonObject | string | null
   }
+  metadata?: JsonObject;
   extra: JsonObject;
   annotations: Annotation[];
   judge_references: JudgeReference[]

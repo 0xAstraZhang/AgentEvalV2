@@ -6,6 +6,7 @@ import { useI18n, type Messages } from '../i18n'
 const LANES: Swimlane[] = ['input', 'model', 'tool']
 
 export function badgeLabelForItem(item: TrajectoryItem, t: Messages['trajectory']): string {
+  if (item.kind === 'system_prompt') return t.badges.system
   if (item.isSyntheticUser || item.span?.span_type === 'user_sim') return t.badges.user
   const kind = item.span?.span_type
   if (kind === 'llm_call') return t.badges.assistant
@@ -127,7 +128,7 @@ export default function SwimlaneMinimap({
                     className={
                       'minimap-seg ' +
                       segTone +
-                      (item.isSyntheticUser ? ' is-tick' : '') +
+                      (item.isSyntheticUser || item.kind === 'system_prompt' ? ' is-tick' : '') +
                       (useDurationScale ? '' : ' is-uniform') +
                       (isActive ? ' active' : '') +
                       (isHovered ? ' hovered' : '') +

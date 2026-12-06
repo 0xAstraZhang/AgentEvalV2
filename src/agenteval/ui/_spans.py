@@ -29,6 +29,12 @@ def generation_ms(row):
     return None
 
 
+def _tps(output_tokens, duration_ms):
+    if output_tokens is None or duration_ms is None or duration_ms <= 0:
+        return None
+    return output_tokens / (duration_ms / 1000.0)
+
+
 def _timestamp(value):
     if value is None:
         return None
@@ -500,6 +506,35 @@ def turns_for(store, trial, grades, notes, *, include_previews=False):
     )
 
 
+def _initial_system_prompt(store, turns):
+    first_llm_uri = None
+    found_uri = None
+    found_ref = None
+    for turn_spans in turns.values():
+        for span in turn_spans:
+            if span["span_type"] != "llm_call":
+                continue
+            if first_llm_uri is None:
+                first_llm_uri = span["uri"]
+            if span["system_prompt_ref"]:
+                found_uri = span["uri"]
+                found_ref = span["system_prompt_ref"]
+                break
+        if found_ref:
+            break
+    preview = None
+    has_more = False
+    if found_ref:
+        blob_previews = _load_blob_previews(store, [found_ref])
+        preview, has_more = _blob_preview(blob_previews, found_ref)
+    return dict(
+        ref=found_ref,
+        span_uri=found_uri or first_llm_uri,
+        preview=preview,
+        has_more=has_more,
+    )
+
+
 def waterfall(store, trial):
     run, tid = trial["run_id"], trial["trial_id"]
     grades = grade_rows(store, run, tid)
@@ -512,6 +547,7 @@ def waterfall(store, trial):
     return dict(
         trial=trial,
         timeline=timeline,
+        initial_system_prompt=_initial_system_prompt(store, turns),
         turns=[dict(turn_idx=i, spans=s) for i, s in turns.items()],
         grades=grades,
         annotations=notes,
@@ -719,6 +755,124 @@ def _messages(store, fields, limit):
     return dict(items=items, total_count=count, truncated=truncated, raw_blob_ref=ref), response
 
 
+def _parent_span(store, row):
+    parent_id = row["parent_span_id"]
+    if not parent_id:
+        return None
+    return store.db.execute(
+        """SELECT * FROM spans WHERE run_id=? AND trial_id=? AND span_id=?
+           ORDER BY turn_idx, seq_idx LIMIT 1""",
+        (row["run_id"], row["trial_id"], parent_id),
+    ).fetchone()
+
+
+def _tool_owner_llm(store, row, parent_row=None):
+    if parent_row is not None and parent_row["span_type"] == "llm_call":
+        return parent_row
+    return preceding_llm(store, row)
+
+
+def _match_tool_in_root(root, tool_name, limit):
+    if not present(root) or not tool_name:
+        return None
+    if root.data[root.start] == 123:  # '{'
+        fields = dict(root.children())
+        root = fields.get("tools", root)
+    if not present(root) or root.data[root.start] != 91:  # '['
+        return None
+    for _, item in root.children():
+        if not present(item) or item.data[item.start] != 123:
+            continue
+        fields = dict(item.children())
+        fn_node = fields.get("function")
+        source_fields = (
+            dict(fn_node.children())
+            if present(fn_node) and fn_node.data[fn_node.start] == 123
+            else fields
+        )
+        name_node = source_fields.get("name")
+        if not present(name_node) or name_node.data[name_node.start] != 34:
+            continue
+        name_page = name_node.page(0, 512)
+        if name_page.truncated or name_page.text != tool_name:
+            continue
+        desc_node = source_fields.get("description")
+        if not present(desc_node):
+            desc_node = fields.get("description")
+        desc_page = desc_node.page(0, limit) if present(desc_node) else None
+        params_node = None
+        for container in (source_fields, fields):
+            for key in ("parameters", "input_schema"):
+                candidate = container.get(key)
+                if present(candidate):
+                    params_node = candidate
+                    break
+            if params_node is not None:
+                break
+        raw_page = item.page(0, limit)
+        raw_parsed = None
+        if not raw_page.truncated:
+            try:
+                raw_parsed = json.loads(raw_page.text)
+            except ValueError:
+                raw_parsed = None
+        params_val = None
+        params_truncated = False
+        if present(params_node):
+            p_page = params_node.page(0, limit)
+            params_truncated = p_page.truncated
+            if not p_page.truncated:
+                try:
+                    params_val = json.loads(p_page.text)
+                except ValueError:
+                    params_val = p_page.text
+            else:
+                params_val = p_page.text
+        return dict(
+            name=tool_name,
+            description=desc_page.text if desc_page else None,
+            parameters=params_val,
+            raw=raw_parsed,
+            raw_text=raw_page.text,
+            truncated=bool(
+                raw_page.truncated
+                or (desc_page.truncated if desc_page else False)
+                or params_truncated
+            ),
+        )
+    return None
+
+
+def _extract_tool_definition(store, llm_row, tool_name, limit):
+    if llm_row is None or not tool_name:
+        return None
+    ref = llm_row["tools_schema_ref"]
+    matched = None
+    try:
+        if ref:
+            with json_blob(store.blobs, ref) as root:
+                matched = _match_tool_in_root(root, tool_name, limit)
+        else:
+            with payload_fields(store, llm_row) as fields:
+                matched = _match_tool_in_root(fields.get("tools_schema"), tool_name, limit)
+    except FileNotFoundError:
+        return None
+    if matched is None:
+        return None
+    matched["inherited_from_uri"] = llm_row["uri"]
+    return matched
+
+
+def _decode_metadata(raw):
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except ValueError:
+        return {}
+
+
 def span_detail(store, row, offset, limit):
     kind = row["span_type"]
     meta = {
@@ -745,6 +899,8 @@ def span_detail(store, row, offset, limit):
     if meta["is_error"] is not None:
         meta["is_error"] = bool(meta["is_error"])
     meta["generation_ms"] = generation_ms(row)
+    parent_row = _parent_span(store, row)
+    meta["parent_span_uri"] = parent_row["uri"] if parent_row else None
     source = row if kind == "llm_call" else preceding_llm(store, row)
     ref = source["system_prompt_ref"] if source else None
     page = store.blobs.get_slice(ref, offset=offset, limit=limit) if ref else None
@@ -753,8 +909,24 @@ def span_detail(store, row, offset, limit):
         inherited_from_uri=source["uri"] if source and kind != "llm_call" else None,
         diff=prompt_diff(store, source, offset, limit) if source else None,
     )
+    tool_owner = _tool_owner_llm(store, row, parent_row) if kind == "tool_call" else None
     with payload_fields(store, row) as fields:
         schema = _field(store, fields, "tools_schema", offset, limit)
+        schema["inherited_from_uri"] = None
+        if kind == "tool_call" and schema["text"] is None and tool_owner is not None:
+            owner_ref = tool_owner["tools_schema_ref"]
+            if owner_ref:
+                try:
+                    owner_page = store.blobs.get_slice(owner_ref, offset=offset, limit=limit)
+                except FileNotFoundError:
+                    owner_page = None
+                schema = page_dict(owner_page, owner_ref, offset, limit, parse=True)
+            else:
+                with payload_fields(store, tool_owner) as owner_fields:
+                    schema = _field(store, owner_fields, "tools_schema", offset, limit)
+            schema["inherited_from_uri"] = (
+                tool_owner["uri"] if schema["text"] is not None else None
+            )
         messages, response = _messages(store, fields, limit)
         tool_io = dict(
             tool_name=row["tool_name"],
@@ -762,6 +934,11 @@ def span_detail(store, row, offset, limit):
             is_error=meta["is_error"],
             error_type=row["error_type"],
             error_traceback=_bounded_value(fields.get("error_traceback"), offset, limit),
+            tool_definition=(
+                _extract_tool_definition(store, tool_owner, row["tool_name"], limit)
+                if kind == "tool_call"
+                else None
+            ),
         )
         for key in ("raw_arguments", "raw_result"):
             tool_io[key] = _field(store, fields, key, offset, limit)
@@ -798,6 +975,8 @@ def span_detail(store, row, offset, limit):
             extra = project_fields(store, fields, fields, offset, limit, budget=limit)
     network.update(
         generation_ms=meta["generation_ms"],
+        generation_tps=_tps(row["output_tokens"], meta["generation_ms"]),
+        total_tps=_tps(row["output_tokens"], row["duration_ms"]),
         cache_hit_rate=cache_hit_rate(row["cached_input_tokens"], row["input_tokens"]),
     )
     grades = grade_rows(store, row["run_id"], row["trial_id"])
@@ -809,6 +988,7 @@ def span_detail(store, row, offset, limit):
         response_message=response,
         tool_io=tool_io,
         network_usage=network,
+        metadata=_decode_metadata(row["metadata_json"]),
         extra=extra,
         annotations=annotation_rows(store, span_uri=row["uri"]),
         judge_references=judge_references(grades)[row["uri"]],

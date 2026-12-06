@@ -16,7 +16,7 @@ import {
   Zap,
 } from 'lucide-react'
 import { api } from '../api/client'
-import type { Annotation, Calibration, Waterfall } from '../api/types'
+import type { Annotation, Calibration, Span, Waterfall } from '../api/types'
 import {
   CopyButton,
   fmtCompactNum,
@@ -32,8 +32,10 @@ import { useI18n } from '../i18n'
 import AnnotationPanel, { NoteEditorModal, type NoteDraft } from './AnnotationPanel'
 import BadcaseExportModal from './BadcaseExportModal'
 import ConversationView from './ConversationView'
-import FourDimInspector from './FourDimInspector'
+import { isMessageSelection, type InspectorSelection } from './InspectorShared'
 import JudgePanel from './JudgePanel'
+import MessageInspector from './MessageInspector'
+import ToolInspector from './ToolInspector'
 import TrajectoryStream from './TrajectoryStream'
 import {
   buildTrajectoryModel,
@@ -77,6 +79,48 @@ export default function TrajectoryReader(props: Props) {
   )
 }
 
+function selectionFromSpan(
+  span: Span,
+  spanMetaByUri: Map<string, { userTurnNumber: number; stepIndex: number }>,
+): InspectorSelection {
+  const meta = spanMetaByUri.get(span.uri)
+  return {
+    kind: 'span',
+    itemId: span.uri,
+    span,
+    userTurnNumber: meta?.userTurnNumber ?? 1,
+    stepIndex: meta?.stepIndex ?? 1,
+  }
+}
+
+function selectionFromItem(
+  item: TrajectoryItem,
+  spanMetaByUri: Map<string, { userTurnNumber: number; stepIndex: number }>,
+): InspectorSelection | null {
+  if (item.kind === 'system_prompt') {
+    return {
+      kind: 'system_prompt',
+      itemId: item.id,
+      spanUri: item.spanUri,
+      systemPromptRef: item.systemPromptRef,
+    }
+  }
+  if (item.kind === 'user_message') {
+    return {
+      kind: 'user_message',
+      itemId: item.id,
+      spanUri: item.spanUri,
+      userText: item.fullUserText ?? item.primaryText ?? '',
+      userMessageIndex: item.userMessageIndex,
+      userTurnNumber: item.userTurnNumber || 1,
+    }
+  }
+  if (item.span) {
+    return selectionFromSpan(item.span, spanMetaByUri)
+  }
+  return null
+}
+
 function Reader({
   run,
   trial,
@@ -95,20 +139,39 @@ function Reader({
   const [exporting, setExporting] = useState(false)
   const [view, setView] = useState<'trajectory' | 'conversation'>('trajectory')
   const [inspectorOpen, setInspectorOpen] = useState(Boolean(initialUri))
-  const [selectedItemId, setSelectedItemId] = useState<string | null>(initialUri)
+  const [manualSelection, setManualSelection] = useState<InspectorSelection | null>(null)
   const workspaceRef = useRef<HTMLDivElement>(null)
 
   const spans = useMemo(() => data.turns.flatMap(t => t.spans), [data.turns])
   const model = useMemo(() => buildTrajectoryModel(data, notes), [data, notes])
   const [requested, setRequested] = useState<Jump | null>(null)
 
+  const sourceFormat =
+    typeof data.trial.metadata?.source_format === 'string'
+      ? data.trial.metadata.source_format
+      : null
+
   const match = spans.find(s => s.uri === initialUri)
-  const active = match ?? spans.find(hasError) ?? spans[0]
+  const fallbackSpan = match ?? spans.find(hasError) ?? spans[0] ?? null
   const routeJump = useMemo(
     () => (initialUri && match ? { uris: [initialUri], sequence: 0 } : null),
     [initialUri, match],
   )
   const jump = requested?.uris[0] === initialUri ? requested : routeJump
+
+  // Resolve the active inspector selection: explicit manual selection takes precedence,
+  // falling back to URL-selected span or default span when inspector is open.
+  const activeSelection: InspectorSelection | null = useMemo(() => {
+    if (!inspectorOpen) return null
+    if (manualSelection) return manualSelection
+    if (fallbackSpan) return selectionFromSpan(fallbackSpan, model.spanMetaByUri)
+    return null
+  }, [inspectorOpen, manualSelection, fallbackSpan, model.spanMetaByUri])
+
+  const activeSpanUri =
+    activeSelection?.kind === 'span'
+      ? activeSelection.span.uri
+      : activeSelection?.spanUri ?? fallbackSpan?.uri ?? null
 
   function select(uris: string[], scrollToWorkspace = false) {
     const found = uris.filter(uri => spans.some(s => s.uri === uri))
@@ -116,9 +179,10 @@ function Reader({
       onSelect(uris[0])
       return
     }
+    const targetSpan = spans.find(s => s.uri === found[0])!
     setView('trajectory')
     setInspectorOpen(true)
-    setSelectedItemId(found[0])
+    setManualSelection(selectionFromSpan(targetSpan, model.spanMetaByUri))
     setRequested(old => ({ uris: found, sequence: (old?.sequence ?? 0) + 1 }))
     onSelect(found[0])
     if (scrollToWorkspace && workspaceRef.current) {
@@ -130,32 +194,38 @@ function Reader({
   }
 
   function handleSelectItem(item: TrajectoryItem) {
-    setSelectedItemId(item.id)
-    if (item.spanUri) {
-      setInspectorOpen(true)
-      onSelect(item.spanUri)
+    const next = selectionFromItem(item, model.spanMetaByUri)
+    if (!next) return
+    setManualSelection(next)
+    setInspectorOpen(true)
+    if (next.kind === 'span') {
+      onSelect(next.span.uri)
+    } else {
+      onSelect(null)
     }
   }
 
   function handleInspectFromConversation(uri: string) {
-    setSelectedItemId(uri)
+    const targetSpan = spans.find(s => s.uri === uri)
+    if (!targetSpan) return
+    setManualSelection(selectionFromSpan(targetSpan, model.spanMetaByUri))
     setInspectorOpen(true)
     onSelect(uri)
   }
 
   function closeInspector() {
     setInspectorOpen(false)
-    setSelectedItemId(null)
+    setManualSelection(null)
     onSelect(null)
   }
 
   function toggleInspector() {
     if (inspectorOpen) {
       closeInspector()
-    } else if (active) {
+    } else if (fallbackSpan) {
       setInspectorOpen(true)
-      setSelectedItemId(active.uri)
-      onSelect(active.uri)
+      setManualSelection(selectionFromSpan(fallbackSpan, model.spanMetaByUri))
+      onSelect(fallbackSpan.uri)
     }
   }
 
@@ -183,7 +253,7 @@ function Reader({
     Boolean(q.slowest_tool) ||
     q.spin_loops.length > 0 ||
     q.context_jumps.length > 0
-  const showInspector = inspectorOpen && Boolean(active)
+  const showInspector = inspectorOpen && Boolean(activeSelection)
 
   const tokenTitle =
     t.total_tokens !== null
@@ -345,7 +415,11 @@ function Reader({
       >
         <section className="sheet traj-sheet" aria-label={m.trajectory.sheetAria}>
           <div className="reader-mode-bar">
-            <div className="underline-tabs reader-mode-tabs" role="tablist" aria-label={m.trajectory.viewModeAria}>
+            <div
+              className="underline-tabs reader-mode-tabs"
+              role="tablist"
+              aria-label={m.trajectory.viewModeAria}
+            >
               <button
                 type="button"
                 role="tab"
@@ -368,7 +442,7 @@ function Reader({
               </button>
             </div>
 
-            {active && (
+            {fallbackSpan && (
               <button
                 type="button"
                 className={'compact quiet inspector-toggle-btn ' + (showInspector ? 'is-open' : '')}
@@ -387,8 +461,9 @@ function Reader({
             <TrajectoryStream
               model={model}
               totalDurationMs={data.timeline.total_duration_ms}
-              activeItemId={showInspector ? selectedItemId : null}
-              activeSpanUri={showInspector ? active?.uri ?? null : null}
+              sourceFormat={sourceFormat}
+              activeItemId={showInspector ? activeSelection?.itemId ?? null : null}
+              activeSpanUri={showInspector ? activeSpanUri : null}
               notes={notes}
               jump={jump}
               inspectorOpen={showInspector}
@@ -399,19 +474,40 @@ function Reader({
             <ConversationView
               data={data}
               model={model}
-              activeSpanUri={showInspector ? active?.uri ?? null : null}
+              sourceFormat={sourceFormat}
+              activeItemId={showInspector ? activeSelection?.itemId ?? null : null}
+              activeSpanUri={showInspector ? activeSpanUri : null}
+              onSelectItem={handleSelectItem}
               onInspectSpan={handleInspectFromConversation}
             />
           )}
         </section>
 
-        {showInspector && active && (
-          <FourDimInspector
-            key={active.uri}
-            span={active}
-            annotate={setDraft}
-            onClose={closeInspector}
-          />
+        {showInspector && activeSelection && (
+          isMessageSelection(activeSelection) ? (
+            <MessageInspector
+              key={activeSelection.itemId}
+              selection={activeSelection}
+              spans={spans}
+              sourceFormat={sourceFormat}
+              annotate={setDraft}
+              onJumpSpan={uri => select([uri])}
+              onClose={closeInspector}
+            />
+          ) : (
+            activeSelection.kind === 'span' && (
+              <ToolInspector
+                key={activeSelection.itemId}
+                span={activeSelection.span}
+                userTurnNumber={activeSelection.userTurnNumber}
+                stepIndex={activeSelection.stepIndex}
+                sourceFormat={sourceFormat}
+                annotate={setDraft}
+                onJumpSpan={uri => select([uri])}
+                onClose={closeInspector}
+              />
+            )
+          )
         )}
       </div>
 
@@ -424,7 +520,7 @@ function Reader({
         />
         <AnnotationPanel
           run={run}
-          active={active?.uri ?? null}
+          active={activeSpanUri}
           notes={notes}
           edit={setDraft}
           jump={uris => select(uris, true)}

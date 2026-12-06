@@ -494,6 +494,8 @@ def test_virgo_workspace_cli_ingest_metrics_redaction_and_ui_api(tmp_path):
     wf = client.get(
         "/api/runs/zhangyu-test-ws/trials/20261206-162054_oksession1/waterfall"
     ).json()
+    assert wf["initial_system_prompt"]["ref"] is None
+    assert wf["initial_system_prompt"]["preview"] is None
     assert len(wf["turns"]) == 2
     t0_llm, t0_tool = wf["turns"][0]["spans"]
     (t1_llm,) = wf["turns"][1]["spans"]
@@ -510,6 +512,16 @@ def test_virgo_workspace_cli_ingest_metrics_redaction_and_ui_api(tmp_path):
     ).json()
     assert detail["response_message"]["reasoning_content"] == "Need to run bash"
     assert detail["messages"]["items"][0]["content"] == f"check secret {MASK}"
+    assert detail["network_usage"]["ttft_ms"] is None
+    assert detail["network_usage"]["generation_tps"] is None
+    assert detail["network_usage"]["total_tps"] > 0
+    tool_detail = client.get(
+        "/api/spans/detail",
+        params={"uri": t0_tool["uri"]},
+    ).json()
+    assert tool_detail["meta"]["parent_span_uri"] == t0_llm["uri"]
+    assert tool_detail["tool_io"]["tool_definition"] is None
+    assert tool_detail["metadata"]["details"]["exit_code"] == 0
 
 
 def test_virgo_auto_detection_does_not_intercept_utp_traces(tmp_path):

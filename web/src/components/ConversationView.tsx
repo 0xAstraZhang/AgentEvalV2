@@ -11,7 +11,7 @@ import { useI18n } from '../i18n'
 interface ConvTurn {
   turnNumber: number
   userText: string | null
-  userSpanUri: string | null
+  userItem: TrajectoryItem | null
   steps: TrajectoryItem[]
   replies: { span: Span; fallbackText: string; hasMore: boolean; isFinal: boolean }[]
   errors: TrajectoryItem[]
@@ -29,7 +29,7 @@ function buildConversationTurns(model: TrajectoryModel, data: Waterfall): ConvTu
       current = {
         turnNumber: num,
         userText: null,
-        userSpanUri: null,
+        userItem: null,
         steps: [],
         replies: [],
         errors: [],
@@ -43,13 +43,15 @@ function buildConversationTurns(model: TrajectoryModel, data: Waterfall): ConvTu
   }
 
   for (const item of model.items) {
+    if (item.kind === 'system_prompt') continue
     const turn = ensureTurn(item.userTurnNumber || 1)
-    if (item.isSyntheticUser || item.span?.span_type === 'user_sim') {
+    if (item.kind === 'user_message' || item.span?.span_type === 'user_sim') {
+      const text = item.fullUserText ?? item.span?.preview?.text ?? item.primaryText
       if (!turn.userText) {
-        turn.userText = item.span?.preview?.text ?? item.primaryText
-        turn.userSpanUri = item.spanUri
-      } else if (item.primaryText) {
-        turn.userText += '\n\n' + (item.span?.preview?.text ?? item.primaryText)
+        turn.userText = text
+        turn.userItem = item
+      } else if (text) {
+        turn.userText += '\n\n' + text
       }
       continue
     }
@@ -112,16 +114,26 @@ function buildConversationTurns(model: TrajectoryModel, data: Waterfall): ConvTu
 export default function ConversationView({
   data,
   model,
+  sourceFormat,
+  activeItemId,
   activeSpanUri,
+  onSelectItem,
   onInspectSpan,
 }: {
   data: Waterfall
   model: TrajectoryModel
+  sourceFormat: string | null
+  activeItemId: string | null
   activeSpanUri: string | null
+  onSelectItem: (item: TrajectoryItem) => void
   onInspectSpan: (uri: string) => void
 }) {
   const { m } = useI18n()
   const t = m.trajectory
+  const systemItem = useMemo(
+    () => model.items.find(i => i.kind === 'system_prompt') ?? null,
+    [model.items],
+  )
   const turns = useMemo(() => buildConversationTurns(model, data), [model, data])
   const [expandedTurns, setExpandedTurns] = useState<Set<number>>(new Set())
   const [fullTexts, setFullTexts] = useState<Record<string, string>>({})
@@ -161,19 +173,64 @@ export default function ConversationView({
 
   return (
     <div className="conv-view">
+      {systemItem && (
+        <button
+          type="button"
+          className={
+            'conv-system-card ' +
+            (activeItemId === systemItem.id ? 'active ' : '') +
+            (!systemItem.hasSystemPrompt ? 'is-unobserved' : '')
+          }
+          onClick={() => onSelectItem(systemItem)}
+        >
+          <div className="conv-msg-head">
+            <span className="traj-badge tone-system">{t.badges.system}</span>
+            <span className="count-text">{t.systemPromptEntry}</span>
+            <span className="conv-inspect-hint">
+              <ExternalLink size={12} />
+              {t.inspectStep}
+            </span>
+          </div>
+          <div className={'conv-system-preview ' + (!systemItem.hasSystemPrompt ? 'muted' : '')}>
+            {systemItem.hasSystemPrompt && systemItem.primaryText
+              ? systemItem.primaryText
+              : sourceFormat === 'virgo_session'
+                ? t.systemPromptVirgoUnobserved
+                : t.systemPromptUnobserved}
+          </div>
+        </button>
+      )}
+
       {turns.map(turn => {
         const isOpen = expandedTurns.has(turn.turnNumber)
         return (
           <section className="conv-turn" key={turn.turnNumber}>
-            {turn.userText && (
-              <div className="conv-msg conv-user">
+            {turn.userText ? (
+              <div
+                className={
+                  'conv-msg conv-user ' +
+                  (turn.userItem && activeItemId === turn.userItem.id ? 'active' : '')
+                }
+              >
                 <div className="conv-msg-head">
                   <span className="traj-badge tone-user">{t.badges.user}</span>
-                  {turns.length > 1 && (
-                    <span className="count-text">{t.turnDivider(turn.turnNumber)}</span>
+                  <span className="count-text">{t.turnDivider(turn.turnNumber)}</span>
+                  {turn.userItem && (
+                    <button
+                      type="button"
+                      className="quiet compact conv-inspect-btn"
+                      onClick={() => onSelectItem(turn.userItem!)}
+                    >
+                      <ExternalLink size={12} />
+                      {t.inspectStep}
+                    </button>
                   )}
                 </div>
                 <div className="conv-user-text">{turn.userText}</div>
+              </div>
+            ) : (
+              <div className="conv-turn-label-only">
+                <span className="count-text">{t.turnDivider(turn.turnNumber)}</span>
               </div>
             )}
 

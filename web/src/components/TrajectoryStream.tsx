@@ -18,6 +18,7 @@ import { useI18n } from '../i18n'
 export default function TrajectoryStream({
   model,
   totalDurationMs,
+  sourceFormat,
   activeItemId,
   activeSpanUri,
   notes,
@@ -28,6 +29,7 @@ export default function TrajectoryStream({
 }: {
   model: TrajectoryModel
   totalDurationMs: number
+  sourceFormat: string | null
   activeItemId: string | null
   activeSpanUri: string | null
   notes: Annotation[]
@@ -70,12 +72,17 @@ export default function TrajectoryStream({
     })
   }, [model.items, errorsOnly, showTurns, showCalls, showSubcalls, trimmedQuery])
 
+  const minimapItems = useMemo(
+    () => model.items.filter(item => item.kind !== 'system_prompt' || item.hasSystemPrompt),
+    [model.items],
+  )
+
   const visibleIds = useMemo(() => new Set(visibleItems.map(i => i.id)), [visibleItems])
 
   const resolvedActiveId = useMemo(() => {
     if (activeItemId && model.items.some(i => i.id === activeItemId)) return activeItemId
     if (activeSpanUri) {
-      return model.items.find(i => !i.isSyntheticUser && i.spanUri === activeSpanUri)?.id ?? null
+      return model.items.find(i => i.kind === 'span' && i.spanUri === activeSpanUri)?.id ?? null
     }
     return null
   }, [activeItemId, activeSpanUri, model.items])
@@ -83,7 +90,7 @@ export default function TrajectoryStream({
   useEffect(() => {
     if (!jump) return
     const targetUri = jump.uris[0]
-    const targetItem = model.items.find(i => !i.isSyntheticUser && i.spanUri === targetUri)
+    const targetItem = model.items.find(i => i.kind === 'span' && i.spanUri === targetUri)
     if (targetItem) {
       if (targetItem.group === 'turn') setShowTurns(true)
       if (targetItem.group === 'call') setShowCalls(true)
@@ -239,9 +246,9 @@ export default function TrajectoryStream({
         </div>
       </div>
 
-      {model.items.length > 0 && (
+      {minimapItems.length > 0 && (
         <SwimlaneMinimap
-          items={model.items}
+          items={minimapItems}
           visibleIds={visibleIds}
           activeItemId={resolvedActiveId}
           hoveredId={hoveredId}
@@ -254,16 +261,17 @@ export default function TrajectoryStream({
       )}
 
       <div className="traj-list" ref={listRef} role="listbox" aria-label={t.listAria}>
-        {visibleItems.map((item, idx) => {
+        {visibleItems.map(item => {
           const isActive = item.id === resolvedActiveId
           const isHovered = item.id === hoveredId
           const isFlashed =
-            !item.isSyntheticUser && item.spanUri !== null && flashed.includes(item.spanUri)
-          const noteCount = item.spanUri && !item.isSyntheticUser ? notesByUri.get(item.spanUri) ?? 0 : 0
-          const showTurnDivider =
-            model.userTurnCount > 1 && item.startsUserTurn && idx > 0
+            item.kind === 'span' && item.spanUri !== null && flashed.includes(item.spanUri)
+          const noteCount =
+            item.spanUri && item.kind === 'span' ? notesByUri.get(item.spanUri) ?? 0 : 0
+          const showTurnDivider = item.startsUserTurn
+          const isSystemRow = item.kind === 'system_prompt'
           const isIoRow =
-            !item.isSyntheticUser &&
+            item.kind === 'span' &&
             item.span !== null &&
             item.span.span_type !== 'llm_call' &&
             item.span.span_type !== 'user_sim'
@@ -281,7 +289,7 @@ export default function TrajectoryStream({
                 role="option"
                 aria-selected={isActive}
                 data-item-id={item.id}
-                data-uri={!item.isSyntheticUser ? item.spanUri ?? undefined : undefined}
+                data-uri={item.kind === 'span' ? item.spanUri ?? undefined : undefined}
                 className={
                   'traj-row ' +
                   (isActive ? 'active ' : '') +
@@ -289,6 +297,7 @@ export default function TrajectoryStream({
                   (isFlashed ? 'flash ' : '') +
                   (item.isError ? 'is-error ' : '') +
                   (item.badgeTone === 'assistant_reply' ? 'is-reply ' : '') +
+                  (isSystemRow && !item.hasSystemPrompt ? 'is-unobserved ' : '') +
                   (indentLevel > 0 ? 'is-subcall ' : '') +
                   (inspectorOpen ? 'is-compact' : '')
                 }
@@ -302,7 +311,19 @@ export default function TrajectoryStream({
                 </span>
 
                 <div className="traj-body">
-                  {isIoRow ? (
+                  {isSystemRow ? (
+                    <div className="traj-line">
+                      {item.hasSystemPrompt && item.primaryText ? (
+                        <span className="traj-text">{item.primaryText}</span>
+                      ) : (
+                        <span className="traj-text muted">
+                          {sourceFormat === 'virgo_session'
+                            ? t.systemPromptVirgoUnobserved
+                            : t.systemPromptUnobserved}
+                        </span>
+                      )}
+                    </div>
+                  ) : isIoRow ? (
                     <div className="traj-io">
                       <span className="traj-io-in">
                         {item.title && <strong className="traj-tool-name">{item.title}</strong>}

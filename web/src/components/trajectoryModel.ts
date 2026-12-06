@@ -13,8 +13,10 @@ export interface Jump {
 }
 
 export type Swimlane = 'input' | 'model' | 'tool'
-export type FilterGroup = 'turn' | 'call' | 'subcall'
+export type FilterGroup = 'system' | 'turn' | 'call' | 'subcall'
+export type TrajectoryItemKind = 'system_prompt' | 'user_message' | 'span'
 export type BadgeTone =
+  | 'system'
   | 'user'
   | 'assistant_think'
   | 'assistant_reply'
@@ -27,9 +29,14 @@ export type BadgeTone =
 
 export interface TrajectoryItem {
   id: string
+  kind: TrajectoryItemKind
   spanUri: string | null
   span: Span | null
   isSyntheticUser: boolean
+  userMessageIndex: number | null
+  fullUserText: string | null
+  hasSystemPrompt: boolean
+  systemPromptRef: string | null
   stepIndex: number
   userTurnNumber: number
   startsUserTurn: boolean
@@ -58,6 +65,8 @@ export interface TrajectoryModel {
   subcallCount: number
   errorCount: number
   hasTiming: boolean
+  hasSystemPrompt: boolean
+  spanMetaByUri: Map<string, { userTurnNumber: number; stepIndex: number }>
 }
 
 function analyzeHierarchy(turns: Turn[]) {
@@ -90,24 +99,45 @@ function analyzeHierarchy(turns: Turn[]) {
   return { depths, subcalls }
 }
 
-function extractFallbackInput(payload: Json): string | null {
+function extractRawFallbackInput(payload: Json): string | null {
   if (payload === null || payload === undefined) return null
-  if (typeof payload === 'string') return singleLine(payload) || null
+  if (typeof payload === 'string') return payload.trim() || null
   if (typeof payload === 'object' && !Array.isArray(payload)) {
     for (const key of ['prompt', 'task', 'input', 'query', 'question', 'message']) {
       const value = payload[key]
-      if (typeof value === 'string' && value.trim()) return singleLine(value)
+      if (typeof value === 'string' && value.trim()) return value.trim()
     }
     const um = payload['user_messages']
     if (Array.isArray(um) && typeof um[0] === 'string' && um[0].trim()) {
-      return singleLine(um[0])
+      return um[0].trim()
     }
   }
   try {
-    return singleLine(JSON.stringify(payload)) || null
+    return JSON.stringify(payload) || null
   } catch {
     return null
   }
+}
+
+function extractPayloadUserMessages(payload: Json): string[] {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return []
+  const list = payload['user_messages']
+  if (Array.isArray(list)) {
+    return list.filter((x): x is string => typeof x === 'string' && Boolean(x.trim()))
+  }
+  const prompt = payload['prompt']
+  if (typeof prompt === 'string' && prompt.trim()) return [prompt]
+  return []
+}
+
+function matchFullUserText(previewText: string, candidates: string[], index: number): string {
+  const direct = candidates[index]
+  if (direct && singleLine(direct).startsWith(singleLine(previewText).slice(0, 40))) {
+    return direct
+  }
+  const previewPrefix = singleLine(previewText).slice(0, 40)
+  const found = candidates.find(c => singleLine(c).startsWith(previewPrefix))
+  return found ?? previewText
 }
 
 function laneForSpan(s: Span): Swimlane {
@@ -214,6 +244,7 @@ function summarizeSpan(s: Span, isSubcall: boolean) {
 export function buildTrajectoryModel(data: Waterfall, notes: Annotation[]): TrajectoryModel {
   const { depths, subcalls } = analyzeHierarchy(data.turns)
   const spans = data.turns.flatMap(t => t.spans)
+  const payloadUsers = extractPayloadUserMessages(data.trial.input_payload)
 
   const noteTextByUri = new Map<string, string>()
   for (const n of notes) {
@@ -229,24 +260,73 @@ export function buildTrajectoryModel(data: Waterfall, notes: Annotation[]): Traj
   )
 
   const items: TrajectoryItem[] = []
+  const spanMetaByUri = new Map<string, { userTurnNumber: number; stepIndex: number }>()
   let userTurnNumber = 0
-  let stepIndex = 0
+  let spanStepIndex = 0
+  let syntheticUserCounter = 0
   let callCount = 0
   let subcallCount = 0
   let errorCount = 0
   let hasTiming = false
 
+  // Always include an initial system prompt entry before Turn 1.
+  const firstLlmWithPrompt = spans.find(s => s.span_type === 'llm_call' && s.system_prompt_ref)
+  const firstLlm = spans.find(s => s.span_type === 'llm_call')
+  const sysInfo = data.initial_system_prompt
+  const sysRef = sysInfo?.ref ?? firstLlmWithPrompt?.system_prompt_ref ?? null
+  const sysUri = sysInfo?.span_uri ?? firstLlmWithPrompt?.uri ?? firstLlm?.uri ?? null
+  const sysPreview = singleLine(sysInfo?.preview) || null
+  const hasSystemPrompt = Boolean(sysRef)
+
+  if (spans.length > 0 || sysRef) {
+    items.push({
+      id: 'system:initial',
+      kind: 'system_prompt',
+      spanUri: sysUri,
+      span: null,
+      isSyntheticUser: false,
+      userMessageIndex: null,
+      fullUserText: null,
+      hasSystemPrompt,
+      systemPromptRef: sysRef,
+      stepIndex: 0,
+      userTurnNumber: 0,
+      startsUserTurn: false,
+      lane: 'input',
+      group: 'system',
+      badgeTone: 'system',
+      depth: 0,
+      isSubcall: false,
+      isError: false,
+      relStartMs: 0,
+      durationMs: null,
+      ttftMs: null,
+      title: null,
+      primaryText: sysPreview,
+      secondaryText: null,
+      hasReasoningWithReply: false,
+      toolCallNames: [],
+      searchHaystack: ['system prompt', '系统提示词', sysPreview].filter(Boolean).join(' ').toLowerCase(),
+    })
+  }
+
   if (!hasExtractedUsers) {
-    const fallback = extractFallbackInput(data.trial.input_payload)
+    const rawFallback = extractRawFallbackInput(data.trial.input_payload)
+    const fallback = singleLine(rawFallback)
     if (fallback) {
       userTurnNumber = 1
-      stepIndex += 1
+      const userIdx = syntheticUserCounter++
       items.push({
         id: 'user:initial',
+        kind: 'user_message',
         spanUri: spans[0]?.uri ?? null,
         span: null,
         isSyntheticUser: true,
-        stepIndex,
+        userMessageIndex: userIdx,
+        fullUserText: rawFallback,
+        hasSystemPrompt: false,
+        systemPromptRef: null,
+        stepIndex: 0,
         userTurnNumber,
         startsUserTurn: true,
         lane: 'input',
@@ -263,7 +343,7 @@ export function buildTrajectoryModel(data: Waterfall, notes: Annotation[]): Traj
         secondaryText: null,
         hasReasoningWithReply: false,
         toolCallNames: [],
-        searchHaystack: fallback.toLowerCase(),
+        searchHaystack: (rawFallback ?? fallback).toLowerCase(),
       })
     }
   }
@@ -271,16 +351,23 @@ export function buildTrajectoryModel(data: Waterfall, notes: Annotation[]): Traj
   for (const s of spans) {
     const incomingUsers = s.preview?.input_messages ?? []
     for (let i = 0; i < incomingUsers.length; i++) {
-      const msg = singleLine(incomingUsers[i])
+      const rawIncoming = incomingUsers[i]
+      const msg = singleLine(rawIncoming)
       if (!msg) continue
       userTurnNumber += 1
-      stepIndex += 1
+      const userIdx = syntheticUserCounter++
+      const fullText = matchFullUserText(rawIncoming, payloadUsers, userIdx)
       items.push({
         id: `user:${s.uri}:${i}`,
+        kind: 'user_message',
         spanUri: s.uri,
         span: null,
         isSyntheticUser: true,
-        stepIndex,
+        userMessageIndex: userIdx,
+        fullUserText: fullText,
+        hasSystemPrompt: false,
+        systemPromptRef: null,
+        stepIndex: 0,
         userTurnNumber,
         startsUserTurn: true,
         lane: 'input',
@@ -297,7 +384,7 @@ export function buildTrajectoryModel(data: Waterfall, notes: Annotation[]): Traj
         secondaryText: null,
         hasReasoningWithReply: false,
         toolCallNames: [],
-        searchHaystack: msg.toLowerCase(),
+        searchHaystack: fullText.toLowerCase(),
       })
     }
 
@@ -308,6 +395,7 @@ export function buildTrajectoryModel(data: Waterfall, notes: Annotation[]): Traj
       startsUserTurn = true
     } else if (userTurnNumber === 0) {
       userTurnNumber = 1
+      startsUserTurn = true
     }
 
     const isSubcall = !isUserSim && subcalls.has(s.uri)
@@ -321,7 +409,9 @@ export function buildTrajectoryModel(data: Waterfall, notes: Annotation[]): Traj
     if (err) errorCount += 1
     if (s.duration_ms !== null && s.duration_ms > 0) hasTiming = true
 
-    stepIndex += 1
+    spanStepIndex += 1
+    spanMetaByUri.set(s.uri, { userTurnNumber, stepIndex: spanStepIndex })
+
     const haystack = [
       s.span_type,
       s.tool_name,
@@ -343,10 +433,15 @@ export function buildTrajectoryModel(data: Waterfall, notes: Annotation[]): Traj
 
     items.push({
       id: s.uri,
+      kind: 'span',
       spanUri: s.uri,
       span: s,
       isSyntheticUser: false,
-      stepIndex,
+      userMessageIndex: null,
+      fullUserText: null,
+      hasSystemPrompt: Boolean(s.system_prompt_ref),
+      systemPromptRef: s.system_prompt_ref,
+      stepIndex: spanStepIndex,
       userTurnNumber,
       startsUserTurn,
       lane: laneForSpan(s),
@@ -375,5 +470,7 @@ export function buildTrajectoryModel(data: Waterfall, notes: Annotation[]): Traj
     subcallCount,
     errorCount,
     hasTiming: hasTiming && data.timeline.total_duration_ms > 0,
+    hasSystemPrompt,
+    spanMetaByUri,
   }
 }

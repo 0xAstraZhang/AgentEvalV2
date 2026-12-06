@@ -490,6 +490,10 @@ def test_diff_detects_changed_tool_arguments_without_timing_or_status_changes(cl
 def test_waterfall_timing_prompts_and_evidence(client):
     data = fetch(client, TRIAL + "/waterfall")
     assert data["timeline"] == dict(origin_iso="2026-01-01T00:00:00Z", total_duration_ms=240)
+    assert data["initial_system_prompt"]["span_uri"] == FIRST
+    assert data["initial_system_prompt"]["ref"] is not None
+    assert data["initial_system_prompt"]["preview"] == "Use index A."
+    assert data["initial_system_prompt"]["has_more"] is False
     assert [t["turn_idx"] for t in data["turns"]] == [0, 2, 4]
     assert data["trial"]["final_output"] == {"result": "FAIL"} and data["trial"][
         "input_payload"
@@ -542,7 +546,10 @@ def test_waterfall_timing_prompts_and_evidence(client):
         model="judge", input_tokens=10, output_tokens=4, cost_usd=0.001, duration_ms=None
     )
     assert data["annotations"][0]["cli_command"] == "agenteval attribution-pack --annotation pin"
-    spans = fetch(client, RUN + "/trials/b-regress/waterfall")["turns"][0]["spans"]
+    regress_wf = fetch(client, RUN + "/trials/b-regress/waterfall")
+    assert regress_wf["initial_system_prompt"]["ref"] is None
+    assert regress_wf["initial_system_prompt"]["preview"] is None
+    spans = regress_wf["turns"][0]["spans"]
     assert spans[1]["generation_ms"] is None and not any(s["prompt_changed"] for s in spans)
 
 
@@ -579,6 +586,8 @@ def test_four_dimension_inspector_and_unicode_blob_paging(client, monkeypatch):
         duration_ms=80,
         ttft_ms=5,
         generation_ms=75,
+        generation_tps=pytest.approx(5 / 0.075),
+        total_tps=pytest.approx(5 / 0.080),
         retry_attempt=0,
         response_received=True,
         raw_error=None,
@@ -593,9 +602,12 @@ def test_four_dimension_inspector_and_unicode_blob_paging(client, monkeypatch):
         provider_cost_usd=0.002,
     )
     tool = fetch(client, "/api/spans/detail", uri=TOOL)
+    assert tool["meta"]["parent_span_uri"] == LLM
     assert (
         tool["system_prompt"]["text"] == NEW and tool["system_prompt"]["inherited_from_uri"] == LLM
     )
+    assert tool["tools_schema"]["inherited_from_uri"] == LLM
+    assert tool["tools_schema"]["parsed"] == SCHEMA
     io = tool["tool_io"]
     assert (
         io["tool_name"],
@@ -604,6 +616,15 @@ def test_four_dimension_inspector_and_unicode_blob_paging(client, monkeypatch):
         io["error_type"],
         io["error_traceback"],
     ) == ("lookup", "1", True, "MissingPolicy", "lookup raised MissingPolicy")
+    assert io["tool_definition"] == dict(
+        name="lookup",
+        description="Find a policy",
+        parameters=None,
+        raw={"name": "lookup", "description": "Find a policy"},
+        raw_text='{"description":"Find a policy","name":"lookup"}',
+        truncated=False,
+        inherited_from_uri=LLM,
+    )
     assert io["raw_arguments"]["parsed"] == {"query": "needle"}
     assert (
         tool["judge_references"][0]["dimension"] == "accuracy"
@@ -655,13 +676,45 @@ def test_large_offloaded_schema_history_and_envelope(client, ledger, monkeypatch
                     "llm_call",
                     dict(
                         system_prompt=OLD,
-                        tools_schema=[{"description": LARGE}],
+                        tools_schema=[
+                            {"description": LARGE},
+                            {
+                                "type": "function",
+                                "function": {
+                                    "name": "bash",
+                                    "description": "Execute shell commands",
+                                    "parameters": {
+                                        "type": "object",
+                                        "properties": {"command": {"type": "string"}},
+                                    },
+                                },
+                            },
+                            {
+                                "name": "read_file",
+                                "description": "Read a file",
+                                "input_schema": {"type": "object"},
+                            },
+                        ],
                         messages=history,
                         response_message={"role": "assistant", "content": LARGE},
                         raw_error=LARGE,
                         response_received=False,
                     ),
-                )
+                ),
+                step(
+                    0,
+                    "t_bash",
+                    "tool_call",
+                    dict(tool_name="bash", raw_arguments={"command": "echo ok"}),
+                    parent_span_id="a",
+                ),
+                step(
+                    0,
+                    "t_read",
+                    "tool_call",
+                    dict(tool_name="read_file", raw_arguments={"path": "a.txt"}),
+                    parent_span_id="a",
+                ),
             ],
         )
     monkeypatch.setattr(BlobStore, "get_text", lambda *_: pytest.fail("whole offloaded field read"))
@@ -689,6 +742,15 @@ def test_large_offloaded_schema_history_and_envelope(client, ledger, monkeypatch
         later["tools_schema"]["text"]
         == fetch(client, "/api/spans/blob", ref=schema["ref"], offset=73, limit=17)["text"]
     )
+    bash_detail = fetch(client, "/api/spans/detail", uri="eval://base/b-large/turn/0/span/t_bash")
+    assert bash_detail["tools_schema"]["inherited_from_uri"] == uri
+    assert bash_detail["tool_io"]["tool_definition"]["name"] == "bash"
+    assert bash_detail["tool_io"]["tool_definition"]["description"] == "Execute shell commands"
+    assert bash_detail["tool_io"]["tool_definition"]["parameters"]["type"] == "object"
+    assert bash_detail["tool_io"]["tool_definition"]["truncated"] is False
+    read_detail = fetch(client, "/api/spans/detail", uri="eval://base/b-large/turn/0/span/t_read")
+    assert read_detail["tool_io"]["tool_definition"]["description"] == "Read a file"
+    assert read_detail["tool_io"]["tool_definition"]["parameters"] == {"type": "object"}
 
 
 def test_prompt_changes_follow_llm_order_even_within_a_turn(client, ledger):

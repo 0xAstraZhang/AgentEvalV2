@@ -25,3 +25,7 @@ web/.vite/
 .DS_Store
 .env
 .env.*
+
+# Benchmark runtime ledgers and outputs
+benchmarks/virgo_50/.store/
+benchmarks/virgo_50/runs/

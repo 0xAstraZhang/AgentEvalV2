@@ -21,7 +21,7 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from agenteval.protocol import RunMetaRecord, SpanRecord, SpanStatus, SpanType
+from agenteval.protocol import SpanRecord, SpanStatus, SpanType, TrajectoryStartRecord
 from agenteval.protocol.redaction import RedactionConfig, Redactor
 from agenteval.protocol.utp import TraceId, canonical_json
 from agenteval.protocol.validation import numbered_utp_jsonl
@@ -50,13 +50,10 @@ class ProxyConfig(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     upstream: str
-    run_id: TraceId = Field(
-        default_factory=lambda: datetime.now(UTC).strftime("proxy-%Y%m%dT%H%M%S%fZ")
-    )
     output_path: Path | None = None
     store_dir: Path | None = None
     provider: Literal["auto", "openai", "anthropic"] = "auto"
-    default_trial_id: TraceId | None = None
+    default_trajectory_id: TraceId | None = None
     redactor: Redactor = Field(default_factory=Redactor)
     timeout_seconds: float = Field(default=300.0, gt=0, allow_inf_nan=False)
     allow_upstream_header: bool = False
@@ -109,7 +106,7 @@ def _index(value):
 
 
 @dataclass
-class TrialState:
+class TrajectoryState:
     next_turn: int = 0
     latest_span: str | None = None
     last_failure: tuple[str, str, int] | None = None
@@ -118,7 +115,7 @@ class TrialState:
 class TraceSink:
     def __init__(self, config):
         self.config = config
-        self.runs = set()
+        self.trajectories = set()
         self.lock = anyio.Lock()
 
     def open(self):
@@ -131,10 +128,10 @@ class TraceSink:
                     existing.seek(-1, 2)
                     if existing.read(1) != b"\n":
                         existing.write(b"\n")
-                self.runs.update(
-                    item.run_id
+                self.trajectories.update(
+                    item.trajectory_id
                     for _, item in numbered_utp_jsonl(path)
-                    if isinstance(item, RunMetaRecord)
+                    if isinstance(item, TrajectoryStartRecord)
                 )
 
     def safe_id(self, value):
@@ -143,21 +140,31 @@ class TraceSink:
         return value
 
     def _write(self, span):
-        meta = RunMetaRecord(run_id=span.run_id, redaction_applied=True, created_at=span.started_at)
+        start = TrajectoryStartRecord(
+            trajectory_id=span.trajectory_id,
+            source_format="proxy",
+            started_at=span.started_at,
+            metadata={"redaction_applied": True},
+        )
         span_line = span.model_dump_json() + "\n"
-        batch = (meta.model_dump_json() + "\n" if span.run_id not in self.runs else "") + span_line
+        batch = (
+            start.model_dump_json() + "\n" if span.trajectory_id not in self.trajectories else ""
+        ) + span_line
         if path := self.config.output_path:
             with path.open("a", encoding="utf-8") as out:
                 out.write(batch)
                 out.flush()
         if self.config.store_dir:
-            # ingest_path owns transactions, blob packing and trial rollups. Only stage this batch.
+            # ingest_path owns transactions, blob packing and trajectory rollups.
             with (
                 AgentEvalStore(self.config.store_dir) as store,
                 NamedTemporaryFile(suffix=".jsonl", mode="w", encoding="utf-8") as tmp,
             ):
-                if span.run_id in self.runs and store.get_run(span.run_id) is None:
-                    tmp.write(meta.model_dump_json() + "\n")
+                if (
+                    span.trajectory_id in self.trajectories
+                    and store.get_trajectory(span.trajectory_id) is None
+                ):
+                    tmp.write(start.model_dump_json() + "\n")
                 tmp.write(batch)
                 tmp.flush()
                 report = store.ingest_path(
@@ -165,7 +172,7 @@ class TraceSink:
                 )
                 if report.diagnostics:
                     raise ValueError("Live ingest rejected a redacted proxy record")
-        self.runs.add(span.run_id)
+        self.trajectories.add(span.trajectory_id)
 
     async def write(self, span):
         if self.config.output_path or self.config.store_dir:
@@ -193,20 +200,19 @@ class _RelayStream(httpx.AsyncByteStream):
 
 
 class Call:
-    def __init__(self, config, sink, trials, req, protocol, target):
+    def __init__(self, config, sink, trajectories, req, protocol, target):
         self.config = config
         self.sink = sink
         headers = req.headers
         self.protocol = protocol
         self.path = req.scope["path"]
-        self.run = sink.safe_id(_id(headers.get("x-agenteval-run-id")) or config.run_id)
-        self.trial = sink.safe_id(
-            _id(headers.get("x-agenteval-trial-id"))
-            or config.default_trial_id
-            or "trial-" + uuid4().hex[:12]
+        self.trajectory = sink.safe_id(
+            _id(headers.get("x-agenteval-trajectory-id"))
+            or config.default_trajectory_id
+            or "traj-" + uuid4().hex[:12]
         )
         self.parent = sink.safe_id(_id(headers.get("x-agenteval-parent-span-id")))
-        self.state = trials.setdefault((self.run, self.trial), TrialState())
+        self.state = trajectories.setdefault(self.trajectory, TrajectoryState())
         self.span_id = uuid4().hex
         self.turn = _index(headers.get("x-agenteval-turn-idx"))
         if self.turn is None:
@@ -277,8 +283,7 @@ class Call:
             self.state.last_failure = (self.path, digest, retry)
         await self.sink.write(
             SpanRecord(
-                run_id=self.run,
-                trial_id=self.trial,
+                trajectory_id=self.trajectory,
                 turn_idx=self.turn,
                 span_id=self.span_id,
                 parent_span_id=self.parent,
@@ -345,7 +350,7 @@ class Proxy:
     def __init__(self, config, sink):
         self.config = config
         self.sink = sink
-        self.trials = {}
+        self.trajectories = {}
 
     async def __call__(self, scope, receive, send):
         req = Request(scope, receive)
@@ -370,7 +375,9 @@ class Proxy:
         )
         protocol = protocol_for(req.method, scope["path"], self.config.provider)
         call = (
-            Call(self.config, self.sink, self.trials, req, protocol, target) if protocol else None
+            Call(self.config, self.sink, self.trajectories, req, protocol, target)
+            if protocol
+            else None
         )
         upload_done = False
 
@@ -445,7 +452,7 @@ def create_proxy_app(config: ProxyConfig, *, transport: httpx.AsyncBaseTransport
             yield
 
     async def health(request):
-        return JSONResponse({"status": "ok", "run_id": config.run_id})
+        return JSONResponse({"status": "ok"})
 
     return Starlette(
         routes=[

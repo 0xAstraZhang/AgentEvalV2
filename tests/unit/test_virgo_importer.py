@@ -441,27 +441,30 @@ def test_virgo_workspace_cli_ingest_metrics_redaction_and_ui_api(tmp_path):
     report = json.loads(res.output)
     assert report == {
         "files": 3,
-        "records": 13,
+        "records": 12,
         "spans": 6,
         "diagnostics": 0,
-        "trials": 3,
-        "partial_trials": 1,
+        "trajectories": 3,
+        "partial_trajectories": 1,
     }
 
     with AgentEvalStore(store_dir) as store:
-        ok_trial = store.get_trial("zhangyu-test-ws", "20261206-162054_oksession1")
-        assert ok_trial is not None
-        assert ok_trial["outcome"] == "UNSCORED"
-        assert ok_trial["partial"] == 0
+        ok_traj = store.get_trajectory("20261206-162054_oksession1")
+        assert ok_traj is not None
+        assert ok_traj["outcome"] == "UNSCORED"
+        assert ok_traj["partial"] == 0
+        assert ok_traj["title"] == f"check secret {MASK}"
+        assert ok_traj["source_format"] == "virgo_session"
+        assert ok_traj["sut_name"] == "virgo"
         # 400 (from SSE prompt_tokens) + 450 (50 + 400 fallback) = 850; outputs 20 + 12 = 32
-        assert ok_trial["total_input_tokens"] == 850
-        assert ok_trial["total_cached_input_tokens"] == 700
-        assert ok_trial["total_output_tokens"] == 32
-        assert ok_trial["total_reasoning_tokens"] == 9
-        assert ok_trial["has_missing_tokens"] == 0
-        assert json.loads(ok_trial["input_payload_json"])["prompt"] == f"check secret {MASK}"
+        assert ok_traj["total_input_tokens"] == 850
+        assert ok_traj["total_cached_input_tokens"] == 700
+        assert ok_traj["total_output_tokens"] == 32
+        assert ok_traj["total_reasoning_tokens"] == 9
+        assert ok_traj["has_missing_tokens"] == 0
+        assert json.loads(ok_traj["input_payload_json"])["prompt"] == f"check secret {MASK}"
 
-        spans = store.get_trial_spans("zhangyu-test-ws", "20261206-162054_oksession1")
+        spans = store.get_trajectory_spans("20261206-162054_oksession1")
         assert [s["span_type"] for s in spans] == ["llm_call", "tool_call", "llm_call"]
         llm0, tool, llm1 = spans
         assert llm0["ttft_ms"] is None
@@ -471,29 +474,31 @@ def test_virgo_workspace_cli_ingest_metrics_redaction_and_ui_api(tmp_path):
         assert llm1["turn_idx"] == 1
         assert store.rehydrate_span_payload(llm1)["messages"][0]["content"] == f"check secret {MASK}"
 
-        err_trial = store.get_trial("zhangyu-test-ws", "20261206-162306_errsession")
-        assert err_trial["outcome"] == "ERROR"
-        assert err_trial["partial"] == 0
-        assert err_trial["tool_error_count"] == 1
-        assert err_trial["llm_error_count"] == 1
+        err_traj = store.get_trajectory("20261206-162306_errsession")
+        assert err_traj["outcome"] == "ERROR"
+        assert err_traj["partial"] == 0
+        assert err_traj["tool_error_count"] == 1
+        assert err_traj["llm_error_count"] == 1
         # Second LLM span failed HTTP 400 without real usage, so tokens are missing/null rather than 0
-        assert err_trial["has_missing_tokens"] == 1
-        err_spans = store.get_trial_spans("zhangyu-test-ws", "20261206-162306_errsession")
+        assert err_traj["has_missing_tokens"] == 1
+        err_spans = store.get_trajectory_spans("20261206-162306_errsession")
         assert err_spans[1]["error_signature"] == "tool_call:bash:exit_1"
         assert err_spans[2]["http_status"] == 400
         assert err_spans[2]["response_received"] == 1
         assert err_spans[2]["input_tokens"] is None
         assert err_spans[2]["duration_ms"] == 650.0
 
-        part_trial = store.get_trial("zhangyu-test-ws", "20261206-162500_partial")
-        assert part_trial["partial"] == 1
+        part_traj = store.get_trajectory("20261206-162500_partial")
+        assert part_traj["partial"] == 1
 
     client = TestClient(create_ui_app(store_dir))
-    runs = client.get("/api/runs").json()["runs"]
-    assert [r["run_id"] for r in runs] == ["zhangyu-test-ws"]
-    wf = client.get(
-        "/api/runs/zhangyu-test-ws/trials/20261206-162054_oksession1/waterfall"
-    ).json()
+    items = client.get("/api/trajectories").json()["items"]
+    assert {r["trajectory_id"] for r in items} == {
+        "20261206-162054_oksession1",
+        "20261206-162306_errsession",
+        "20261206-162500_partial",
+    }
+    wf = client.get("/api/trajectories/20261206-162054_oksession1/waterfall").json()
     assert wf["initial_system_prompt"]["ref"] is None
     assert wf["initial_system_prompt"]["preview"] is None
     assert len(wf["turns"]) == 2
@@ -508,7 +513,7 @@ def test_virgo_workspace_cli_ingest_metrics_redaction_and_ui_api(tmp_path):
     assert t1_llm["preview"]["text"] == "All done."
     detail = client.get(
         "/api/spans/detail",
-        params={"uri": "eval://zhangyu-test-ws/20261206-162054_oksession1/turn/0/span/att1"},
+        params={"uri": "eval://20261206-162054_oksession1/turn/0/span/att1"},
     ).json()
     assert detail["response_message"]["reasoning_content"] == "Need to run bash"
     assert detail["messages"]["items"][0]["content"] == f"check secret {MASK}"
@@ -526,7 +531,9 @@ def test_virgo_workspace_cli_ingest_metrics_redaction_and_ui_api(tmp_path):
 
 def test_virgo_auto_detection_does_not_intercept_utp_traces(tmp_path):
     utp = tmp_path / "utp.jsonl"
-    utp.write_text('{"record_type":"trial_start","run_id":"r","trial_id":"t","task_id":"k"}\n')
+    utp.write_text(
+        '{"schema_version":"utp/2.0","record_type":"trajectory_start","trajectory_id":"t","task_id":"k"}\n'
+    )
     assert not is_virgo_path(utp)
 
     broken = tmp_path / "broken.jsonl"
@@ -542,7 +549,7 @@ def test_virgo_auto_detection_does_not_intercept_utp_traces(tmp_path):
     assert json.loads(res.output)["diagnostics"] == 1
 
 
-def test_virgo_single_file_run_override_retries_and_invalid_format(tmp_path):
+def test_virgo_single_file_retries_and_invalid_format(tmp_path):
     sdir = tmp_path / "single-session"
     session_file = sdir / "session.jsonl"
     _write_jsonl(
@@ -645,8 +652,6 @@ def test_virgo_single_file_run_override_retries_and_invalid_format(tmp_path):
             str(session_file),
             "--format",
             "virgo",
-            "--run-id",
-            "custom-run",
             "--store-dir",
             str(store_dir),
             "--json",
@@ -654,11 +659,11 @@ def test_virgo_single_file_run_override_retries_and_invalid_format(tmp_path):
     )
     assert res.exit_code == 0, res.output
     with AgentEvalStore(store_dir) as store:
-        trial = store.get_trial("custom-run", "single-session")
-        assert trial["outcome"] == "UNSCORED"
-        assert trial["partial"] == 0
-        assert json.loads(trial["final_output_json"]) == "ok"
-        s1, s2 = store.get_trial_spans("custom-run", "single-session")
+        traj = store.get_trajectory("single-session")
+        assert traj["outcome"] == "UNSCORED"
+        assert traj["partial"] == 0
+        assert json.loads(traj["final_output_json"]) == "ok"
+        s1, s2 = store.get_trajectory_spans("single-session")
         assert (s1["turn_idx"], s1["retry_attempt"], s1["status"]) == (0, 0, "error")
         assert (s2["turn_idx"], s2["retry_attempt"], s2["status"]) == (0, 1, "ok")
 

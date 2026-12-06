@@ -1,4 +1,4 @@
-"""Local HTTP interface for the AgentEval ledger and analytics."""
+"""Local HTTP interface for the single-layer AgentEval trajectory ledger."""
 
 import re
 import sqlite3
@@ -13,14 +13,14 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
+from agenteval._config import resolve_store_dir
 from agenteval.analytics.attribution import (
     build_attribution_pack,
     export_badcases,
     format_attribution_text,
-    search_run,
+    search_trajectories,
     serialize_badcases,
 )
-from agenteval.analytics.stats import diff_runs, require_run, summarize_run
 from agenteval.importers import (
     MAX_UPLOAD_BYTES,
     MAX_UPLOAD_FILES,
@@ -28,7 +28,6 @@ from agenteval.importers import (
     build_redactor,
     ingest_source,
     is_supported_upload_file,
-    normalize_run_id,
     resolve_staged_upload,
     sanitize_upload_path,
 )
@@ -41,19 +40,18 @@ from ._records import (
     decode_row,
     facets,
     get_annotation,
-    get_trial,
+    get_trajectory,
     grade_rows,
     matches,
-    task_rows,
-    trial_items,
+    trajectory_items,
 )
-from ._spans import aligned_task, page_dict, span_detail, waterfall
+from ._spans import page_dict, span_detail, waterfall
 
 Offset = Annotated[int, Field(ge=0)]
 PageSize = Annotated[int, Query(ge=1, le=128_000)]
 
 
-class TrialFilters(BaseModel):
+class TrajectoryFilters(BaseModel):
     outcome: str | None = None
     partial: bool | None = None
     rubric_dim: str | None = None
@@ -66,19 +64,28 @@ class TrialFilters(BaseModel):
     max_cache_hit_rate: FiniteFloat | None = None
     annotated: bool | None = None
     tag: str | None = None
+    model: str | None = None
     q: str | None = None
     sort_by: Literal[
-        "trial_id",
+        "started_at",
+        "trajectory_id",
         "outcome",
         "duration_ms",
         "total_tokens",
         "tool_error_count",
         "cache_hit_rate",
         "judge_score",
-    ] = "trial_id"
-    sort_dir: Literal["asc", "desc"] = "asc"
+        "turn_count",
+        "span_count",
+    ] = "started_at"
+    sort_dir: Literal["asc", "desc"] = "desc"
     offset: Offset = 0
     limit: Annotated[int, Field(ge=1, le=500)] = 50
+
+
+class BatchDeleteBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    trajectory_ids: list[str] = Field(min_length=1)
 
 
 class EditAnnotation(BaseModel):
@@ -92,8 +99,7 @@ class EditAnnotation(BaseModel):
 
 
 class NewAnnotation(EditAnnotation):
-    run_id: str
-    trial_id: str
+    trajectory_id: str
     span_uri: str | None = None
     turn_idx: Offset | None = None
 
@@ -118,11 +124,10 @@ class Calibration(BaseModel):
 
 class Badcases(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    run_id: str
-    trial_ids: list[str] | None = None
+    trajectory_ids: list[str] | None = None
     outcomes: list[Outcome] = Field(default_factory=lambda: [Outcome.FAIL, Outcome.TIMEOUT])
     tag: str | None = None
-    max_turn_by_trial: dict[str, Offset] | None = None
+    max_turn_by_trajectory: dict[str, Offset] | None = None
     format: Literal["json", "jsonl", "yaml"] = "json"
 
 
@@ -130,7 +135,6 @@ class IngestPathBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     path: str = Field(min_length=1)
     format: IngestFormat = "auto"
-    run_id: str | None = None
     redact_patterns: list[str] = Field(default_factory=list)
     use_default_redaction: bool = True
 
@@ -162,11 +166,8 @@ def _create_calibration(store, grade_id, body):
         values["evidence_span_uris"] = original["evidence_span_uris"] or grade["evidence_span_uris"]
     for uri in body.evidence_span_uris:
         anchor = parse_eval_uri(uri)
-        if (anchor.run_id, anchor.trial_id) != (
-            grade["run_id"],
-            grade["trial_id"],
-        ) or anchor.span_id is None:
-            raise ValueError("Calibration evidence must address a span in the graded trial")
+        if anchor.trajectory_id != grade["trajectory_id"] or anchor.span_id is None:
+            raise ValueError("Calibration evidence must address a span in the graded trajectory")
         if store.get_span(uri) is None:
             raise KeyError(uri)
     cid = store.add_calibration(grade_id, **values)
@@ -176,9 +177,16 @@ def _create_calibration(store, grade_id, body):
     return decode_row(dict(saved))
 
 
+def _sort_value(item, key):
+    if key == "started_at":
+        return item["started_at"] or item["created_at"]
+    return item[key]
+
+
 def create_ui_app(
-    store_dir: Path = Path(".agenteval"), *, static_dir: Path | None = None
+    store_dir: Path | str | None = None, *, static_dir: Path | None = None
 ) -> FastAPI:
+    resolved_store_dir = resolve_store_dir(store_dir)
     app = FastAPI(title="AgentEval Workbench", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(
         CORSMiddleware,
@@ -191,7 +199,7 @@ def create_ui_app(
     def get_store(*, write=False):
         # FastAPI may dispatch a sync yield dependency, route and cleanup to different
         # workers. Enter this context *inside* the sync route to retain SQLite affinity.
-        with AgentEvalStore(store_dir) as store:
+        with AgentEvalStore(resolved_store_dir) as store:
             try:
                 with store.db:
                     store.db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
@@ -207,89 +215,62 @@ def create_ui_app(
 
     @app.get("/api/health")
     def health():
-        return {"status": "ok", "store_dir": str(store_dir)}
+        return {"status": "ok", "store_dir": str(resolved_store_dir)}
 
-    @app.get("/api/runs")
-    def runs():
+    @app.get("/api/trajectories")
+    def trajectories(filters: Annotated[TrajectoryFilters, Query()]):
         with get_store() as store:
-            notes = dict(
-                store.db.execute("SELECT run_id,count(*) FROM annotations GROUP BY run_id")
-            )
-            calibrations = dict(
-                store.db.execute("SELECT run_id,count(*) FROM judge_calibrations GROUP BY run_id")
-            )
-            return {
-                "runs": [
-                    dict(
-                        **decode_row(row),
-                        summary=summarize_run(store, row["run_id"]),
-                        annotation_count=notes.get(row["run_id"], 0),
-                        calibration_count=calibrations.get(row["run_id"], 0),
-                    )
-                    for row in store.list_runs()
-                ]
-            }
-
-    @app.get("/api/runs/{run_id}/summary")
-    def summary(run_id: str):
-        with get_store() as store:
-            result = summarize_run(store, run_id)
-            return dict(
-                run=decode_row(store.get_run(run_id)), summary=result, facets=facets(store, run_id)
-            )
-
-    @app.get("/api/runs/{run_id}/trials")
-    def trials(run_id: str, filters: Annotated[TrialFilters, Query()]):
-        with get_store() as store:
-            require_run(store, run_id)
-            items = trial_items(store, run_id)
+            all_items = trajectory_items(store)
             outcomes = (
                 {Outcome(o.strip()).value for o in filters.outcome.split(",")}
                 if filters.outcome is not None
                 else None
             )
+            needle = filters.q.strip().lower() if filters.q and filters.q.strip() else None
             hits = None
-            if filters.q is not None:
+            if needle is not None:
                 hits = {
-                    h.trial_id
-                    for h in search_run(
-                        store, run_id, filters.q, limit=sum(t["span_count"] for t in items)
+                    h.trajectory_id
+                    for h in search_trajectories(
+                        store,
+                        filters.q,
+                        limit=max(100, sum(t["span_count"] for t in all_items)),
                     )
                 }
-            items = [t for t in items if matches(t, filters, outcomes, hits)]
+            items = [t for t in all_items if matches(t, filters, outcomes, hits, needle)]
             key = filters.sort_by
-            # Stable ties use the incoming trial_id order. Missing values always sort last.
             observed = sorted(
-                (t for t in items if t[key] is not None),
-                key=lambda t: t[key],
+                (t for t in items if _sort_value(t, key) is not None),
+                key=lambda t: _sort_value(t, key),
                 reverse=filters.sort_dir == "desc",
             )
-            ordered = observed + [t for t in items if t[key] is None]
+            ordered = observed + [t for t in items if _sort_value(t, key) is None]
             return dict(
-                run_id=run_id,
                 total=len(items),
+                total_all=len(all_items),
                 offset=filters.offset,
                 limit=filters.limit,
                 items=ordered[filters.offset : filters.offset + filters.limit],
+                facets=facets(store),
             )
 
-    @app.get("/api/diff")
-    def diff(base: str, cand: str, resamples: Annotated[int, Query(ge=1)] = 2000, seed: int = 42):
-        with get_store() as store:
-            result = diff_runs(store, base, cand, n_resamples=resamples, seed=seed)
-            return dict(diff=result, task_rows=task_rows(store, result))
+    @app.delete("/api/trajectories/{trajectory_id}")
+    def delete_trajectory(trajectory_id: str):
+        with AgentEvalStore(resolved_store_dir) as store:
+            if not store.delete_trajectory(trajectory_id):
+                raise HTTPException(404, f"No matching record: {trajectory_id}")
+            return dict(deleted=trajectory_id)
 
-    @app.get("/api/diff/{base_run_id}/{cand_run_id}/task/{task_id:path}")
-    def task_diff(base_run_id: str, cand_run_id: str, task_id: str):
-        with get_store() as store:
-            require_run(store, base_run_id)
-            require_run(store, cand_run_id)
-            return aligned_task(store, base_run_id, cand_run_id, task_id)
+    @app.post("/api/trajectories/batch-delete")
+    def batch_delete_trajectories(body: BatchDeleteBody):
+        with AgentEvalStore(resolved_store_dir) as store:
+            deleted = store.delete_trajectories(body.trajectory_ids)
+            return dict(deleted=deleted, count=len(deleted))
 
-    @app.get("/api/runs/{run_id}/trials/{trial_id}/waterfall")
-    def trial_waterfall(run_id: str, trial_id: str):
+    @app.get("/api/trajectories/{trajectory_id}/waterfall")
+    def trajectory_waterfall(trajectory_id: str):
         with get_store() as store:
-            return waterfall(store, get_trial(store, run_id, trial_id))
+            return waterfall(store, get_trajectory(store, trajectory_id))
 
     @app.get("/api/spans/detail")
     def detail(uri: str, offset: Offset = 0, limit: PageSize = 16000):
@@ -307,11 +288,11 @@ def create_ui_app(
             page = store.blobs.get_slice(ref, offset=offset, limit=limit)
             return page_dict(page, ref, offset, limit)
 
-    @app.get("/api/runs/{run_id}/trials/{trial_id}/grades")
-    def grades(run_id: str, trial_id: str):
+    @app.get("/api/trajectories/{trajectory_id}/grades")
+    def grades(trajectory_id: str):
         with get_store() as store:
-            get_trial(store, run_id, trial_id)
-            return dict(grades=grade_rows(store, run_id, trial_id))
+            get_trajectory(store, trajectory_id)
+            return dict(grades=grade_rows(store, trajectory_id))
 
     @app.post("/api/grades/{grade_id}/calibrate", status_code=201)
     def calibrate(grade_id: str, body: Calibration):
@@ -319,19 +300,11 @@ def create_ui_app(
             return _create_calibration(store, grade_id, body)
 
     @app.get("/api/calibrations")
-    def calibrations(run_id: str | None = None, format: Literal["json", "jsonl"] = "json"):
+    def calibrations(
+        trajectory_id: str | None = None, format: Literal["json", "jsonl"] = "json"
+    ):
         with get_store() as store:
-            rows = (
-                store.list_calibrations(run_id)
-                if run_id is not None
-                else (
-                    dict(r)
-                    for r in store.db.execute(
-                        "SELECT * FROM judge_calibrations ORDER BY calibration_id"
-                    )
-                )
-            )
-            records = [decode_row(r) for r in rows]
+            records = [decode_row(r) for r in store.list_calibrations(trajectory_id)]
             if format == "jsonl":
                 return Response(
                     "".join(canonical_json(r) + "\n" for r in records),
@@ -342,22 +315,21 @@ def create_ui_app(
 
     @app.get("/api/annotations")
     def list_notes(
-        run_id: str | None = None,
-        trial_id: str | None = None,
+        trajectory_id: str | None = None,
         span_uri: str | None = None,
         tag: str | None = None,
     ):
         with get_store() as store:
             return dict(
                 annotations=annotation_rows(
-                    store, run_id=run_id, trial_id=trial_id, span_uri=span_uri, tag=tag
+                    store, trajectory_id=trajectory_id, span_uri=span_uri, tag=tag
                 )
             )
 
     @app.post("/api/annotations", status_code=201)
     def add_note(body: NewAnnotation):
         with get_store(write=True) as store:
-            get_trial(store, body.run_id, body.trial_id)
+            get_trajectory(store, body.trajectory_id)
             if body.span_uri is not None:
                 if parse_eval_uri(body.span_uri).span_id is None:
                     raise ValueError("Expected a span URI")
@@ -384,15 +356,19 @@ def create_ui_app(
     def attribution(
         annotation_id: str | None = None,
         tag: str | None = None,
-        run_id: str | None = None,
+        trajectory_id: str | None = None,
         max_chars: PageSize = 16000,
     ):
         with get_store() as store:
             pack = build_attribution_pack(
-                store, annotation_id=annotation_id, tag=tag, run_id=run_id, max_chars=max_chars
+                store,
+                annotation_id=annotation_id,
+                tag=tag,
+                trajectory_id=trajectory_id,
+                max_chars=max_chars,
             )
             return dict(
-                cli_command=attribution_command(annotation_id, tag, run_id),
+                cli_command=attribution_command(annotation_id, tag, trajectory_id),
                 text=format_attribution_text(pack),
                 items=pack.items,
                 max_chars=pack.max_chars,
@@ -402,10 +378,15 @@ def create_ui_app(
     def badcases(body: Badcases):
         with get_store() as store:
             data = export_badcases(store, **body.model_dump(exclude={"format"}))
+            prefix = (
+                body.trajectory_ids[0]
+                if body.trajectory_ids and len(body.trajectory_ids) == 1
+                else "trajectories"
+            )
             return dict(
                 count=len(data["cases"]),
                 format=body.format,
-                filename=f"{body.run_id}-badcases.{body.format}",
+                filename=f"{prefix}-badcases.{body.format}",
                 content=serialize_badcases(data, body.format),
                 cases=data["cases"],
             )
@@ -416,17 +397,15 @@ def create_ui_app(
         if not raw_path:
             raise HTTPException(400, "Path is required")
         try:
-            resolved_run_id = normalize_run_id(body.run_id, allow_blank=True)
             redactor = build_redactor(
                 body.redact_patterns, use_default_redaction=body.use_default_redaction
             )
             target = Path(raw_path).expanduser()
-            with AgentEvalStore(store_dir) as store:
+            with AgentEvalStore(resolved_store_dir) as store:
                 summary = ingest_source(
                     store,
                     target,
                     source_format=body.format,
-                    run_id=resolved_run_id,
                     redactor=redactor,
                 )
         except PermissionError as exc:
@@ -444,7 +423,6 @@ def create_ui_app(
         files: Annotated[list[UploadFile], File()],
         relative_paths: Annotated[list[str] | None, Form()] = None,
         format: Annotated[IngestFormat, Form()] = "auto",
-        run_id: Annotated[str | None, Form()] = None,
         redact_patterns: Annotated[list[str] | None, Form()] = None,
         use_default_redaction: Annotated[bool, Form()] = True,
     ):
@@ -459,7 +437,6 @@ def create_ui_app(
                 raise HTTPException(400, "relative_paths length must match files length")
 
             try:
-                resolved_run_id = normalize_run_id(run_id, allow_blank=True)
                 redactor = build_redactor(
                     redact_patterns or (), use_default_redaction=use_default_redaction
                 )
@@ -515,12 +492,11 @@ def create_ui_app(
                         source_format=format,
                         normalized_root=tmp_root / "virgo",
                     )
-                    with AgentEvalStore(store_dir) as store:
+                    with AgentEvalStore(resolved_store_dir) as store:
                         summary = ingest_source(
                             store,
                             target,
                             source_format=format,
-                            run_id=resolved_run_id,
                             redactor=redactor,
                             source_root=staging_root,
                             source_prefix="upload",

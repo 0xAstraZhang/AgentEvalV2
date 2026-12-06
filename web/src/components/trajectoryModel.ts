@@ -245,7 +245,7 @@ function summarizeSpan(s: Span, isSubcall: boolean) {
 export function buildTrajectoryModel(data: Waterfall, notes: Annotation[]): TrajectoryModel {
   const { depths, subcalls } = analyzeHierarchy(data.turns)
   const spans = data.turns.flatMap(t => t.spans)
-  const payloadUsers = extractPayloadUserMessages(data.trial.input_payload)
+  const payloadUsers = extractPayloadUserMessages(data.trajectory.input_payload)
 
   const noteTextByUri = new Map<string, string>()
   for (const n of notes) {
@@ -312,7 +312,7 @@ export function buildTrajectoryModel(data: Waterfall, notes: Annotation[]): Traj
   }
 
   if (!hasExtractedUsers) {
-    const rawFallback = extractRawFallbackInput(data.trial.input_payload)
+    const rawFallback = extractRawFallbackInput(data.trajectory.input_payload)
     const fallback = singleLine(rawFallback)
     if (fallback) {
       userTurnNumber = 1

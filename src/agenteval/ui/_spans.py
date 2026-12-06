@@ -1,6 +1,5 @@
-"""Shape the trace reader and paired-turn views without rehydrating whole spans."""
+"""Shape the trajectory reader views without rehydrating whole spans."""
 
-import hashlib
 import json
 from collections import defaultdict
 from contextlib import nullcontext
@@ -9,9 +8,9 @@ from datetime import UTC, datetime
 from agenteval.analytics._payload import field_page, json_blob, payload_fields, present
 from agenteval.analytics.inspector import REFS, preceding_llm, project_fields, prompt_diff
 from agenteval.analytics.stats import cache_hit_rate
-from agenteval.analytics.triage import trial_card
+from agenteval.analytics.triage import trajectory_card
 
-from ._records import annotation_rows, grade_rows, judge_references, trial_record
+from ._records import annotation_rows, grade_rows, judge_references
 
 _HEADER = """uri,span_id,parent_span_id,turn_idx,seq_idx,span_type,status,started_at,ended_at,
     duration_ms,ttft_ms,model,response_model,tool_name,http_status,retry_attempt,is_error,error_type,
@@ -545,7 +544,7 @@ def _attach_previews(store, rows, spans):
         span["preview"] = preview
 
 
-def turns_for(store, trial, grades, notes, *, include_previews=False):
+def turns_for(store, trajectory, grades, notes, *, include_previews=False):
     refs = judge_references(grades)
     pins = defaultdict(list)
     for note in notes:
@@ -553,11 +552,11 @@ def turns_for(store, trial, grades, notes, *, include_previews=False):
     cols = f"{_HEADER},payload_json,payload_blob_ref" if include_previews else _HEADER
     rows = list(
         store.db.execute(
-            f"SELECT {cols} FROM spans WHERE run_id=? AND trial_id=? ORDER BY turn_idx,seq_idx",
-            (trial["run_id"], trial["trial_id"]),
+            f"SELECT {cols} FROM spans WHERE trajectory_id=? ORDER BY turn_idx,seq_idx",
+            (trajectory["trajectory_id"],),
         )
     )
-    origin_iso = trial["started_at"]
+    origin_iso = trajectory["started_at"]
     origin = _timestamp(origin_iso)
     if origin is None:
         observed = [(dt, r["started_at"]) for r in rows if (dt := _timestamp(r["started_at"]))]
@@ -593,7 +592,7 @@ def turns_for(store, trial, grades, notes, *, include_previews=False):
     if include_previews and rows:
         _attach_previews(store, rows, ordered_spans)
     return turns, dict(
-        origin_iso=origin_iso, total_duration_ms=max(end_ms, trial["duration_ms"] or 0)
+        origin_iso=origin_iso, total_duration_ms=max(end_ms, trajectory["duration_ms"] or 0)
     )
 
 
@@ -626,142 +625,22 @@ def _initial_system_prompt(store, turns):
     )
 
 
-def waterfall(store, trial):
-    run, tid = trial["run_id"], trial["trial_id"]
-    grades = grade_rows(store, run, tid)
-    notes = annotation_rows(store, run_id=run, trial_id=tid)
-    turns, timeline = turns_for(store, trial, grades, notes, include_previews=True)
-    card = trial_card(store, trial)
-    trial["triage"] = {
+def waterfall(store, trajectory):
+    tid = trajectory["trajectory_id"]
+    grades = grade_rows(store, tid)
+    notes = annotation_rows(store, trajectory_id=tid)
+    turns, timeline = turns_for(store, trajectory, grades, notes, include_previews=True)
+    card = trajectory_card(store, trajectory)
+    trajectory["triage"] = {
         k: getattr(card, k) for k in ("spin_loops", "context_jumps", "slowest_llm", "slowest_tool")
     }
     return dict(
-        trial=trial,
+        trajectory=trajectory,
         timeline=timeline,
         initial_system_prompt=_initial_system_prompt(store, turns),
         turns=[dict(turn_idx=i, spans=s) for i, s in turns.items()],
         grades=grades,
         annotations=notes,
-    )
-
-
-_ACTION_FIELDS = {
-    "llm_call": ("messages", "response_message", "sampling_params"),
-    "tool_call": ("raw_arguments", "raw_result"),
-    "retrieval": ("query", "source_id", "documents"),
-    "subagent": ("agent_name", "task_summary", "result_summary"),
-    "guardrail": ("guardrail_name", "triggered", "direction", "action", "reason"),
-    "user_sim": (
-        "persona_id",
-        "utterance",
-        "goal_progress",
-        "should_terminate",
-        "termination_reason",
-    ),
-}
-
-
-def _action_content(store, trial):
-    """Compare observed action content, using existing content addresses for offloaded fields."""
-    turns = defaultdict(list)
-    if trial is None:
-        return turns
-    for row in store.db.execute(
-        """SELECT turn_idx,span_type,payload_json,payload_blob_ref FROM spans
-           WHERE run_id=? AND trial_id=? ORDER BY turn_idx,seq_idx""",
-        (trial["run_id"], trial["trial_id"]),
-    ):
-        action = {}
-        with payload_fields(store, row) as fields:
-            for key in _ACTION_FIELDS[row["span_type"]]:
-                ref = fields.get(REFS.get(key))
-                if present(ref):
-                    action[key] = ref.load()
-                elif present(node := fields.get(key)):
-                    digest = hashlib.sha256()
-                    for chunk in node.chunks():
-                        digest.update(chunk.encode())
-                    action[key] = "sha256:" + digest.hexdigest()
-        turns[row["turn_idx"]].append(action)
-    return turns
-
-
-def aligned_task(store, base_run_id, cand_run_id, task_id):
-    sides = []
-    for run in (base_run_id, cand_run_id):
-        trials = store.list_trials(run, task_id=task_id, limit=2)
-        if len(trials) > 1:
-            raise ValueError(f"Task {task_id!r} has multiple trials in {run!r}")
-        if trials:
-            trial = trial_record(trials[0])
-            tid = trial["trial_id"]
-            turns, _ = turns_for(
-                store,
-                trial,
-                grade_rows(store, run, tid),
-                annotation_rows(store, run_id=run, trial_id=tid),
-            )
-            sides.append((trial, turns))
-        else:
-            sides.append((None, {}))
-    (base, left), (cand, right) = sides
-    if not base and not cand:
-        raise KeyError(task_id)
-
-    base_content, cand_content = _action_content(store, base), _action_content(store, cand)
-    aligned = []
-    first = None
-    for idx in sorted(left.keys() | right.keys()):
-        a, b = left.get(idx, []), right.get(idx, [])
-        reasons = set()
-        if len(a) != len(b):
-            reasons.add("span_count")
-        for left_span, right_span, old, new in zip(
-            a, b, base_content[idx], cand_content[idx], strict=False
-        ):
-            reasons.update(
-                key
-                for key in (
-                    "span_type",
-                    "tool_name",
-                    "status",
-                    "is_error",
-                    "error_signature",
-                    "model",
-                    "response_model",
-                    "system_prompt_ref",
-                    "tools_schema_ref",
-                    "http_status",
-                    "retry_attempt",
-                )
-                if left_span[key] != right_span[key]
-            )
-            reasons.update(key for key in old.keys() | new.keys() if old.get(key) != new.get(key))
-        if reasons and first is None:
-            first = idx
-        aligned.append(
-            dict(
-                turn_idx=idx,
-                diverged=bool(reasons),
-                divergence_reasons=sorted(reasons),
-                base_spans=a,
-                cand_spans=b,
-            )
-        )
-    deltas = {}
-    for key in ("duration_ms", "total_tokens", "tool_error_count", "cache_hit_rate"):
-        deltas[key] = (
-            cand[key] - base[key]
-            if base and cand and base[key] is not None and cand[key] is not None
-            else None
-        )
-    return dict(
-        base_trial=base,
-        cand_trial=cand,
-        digest_match=bool(base and cand and base["task_digest"] == cand["task_digest"]),
-        first_divergence_turn=first,
-        metric_deltas=deltas,
-        aligned_turns=aligned,
     )
 
 
@@ -851,9 +730,9 @@ def _parent_span(store, row):
     if not parent_id:
         return None
     return store.db.execute(
-        """SELECT * FROM spans WHERE run_id=? AND trial_id=? AND span_id=?
+        """SELECT * FROM spans WHERE trajectory_id=? AND span_id=?
            ORDER BY turn_idx, seq_idx LIMIT 1""",
-        (row["run_id"], row["trial_id"], parent_id),
+        (row["trajectory_id"], parent_id),
     ).fetchone()
 
 
@@ -970,8 +849,7 @@ def span_detail(store, row, offset, limit):
         k: row[k]
         for k in (
             "uri",
-            "run_id",
-            "trial_id",
+            "trajectory_id",
             "span_id",
             "parent_span_id",
             "span_type",
@@ -1070,7 +948,7 @@ def span_detail(store, row, offset, limit):
         total_tps=_tps(row["output_tokens"], row["duration_ms"]),
         cache_hit_rate=cache_hit_rate(row["cached_input_tokens"], row["input_tokens"]),
     )
-    grades = grade_rows(store, row["run_id"], row["trial_id"])
+    grades = grade_rows(store, row["trajectory_id"])
     return dict(
         meta=meta,
         system_prompt=prompt,

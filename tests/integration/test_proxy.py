@@ -1,26 +1,16 @@
-"""Behavior at the ASGI, trace, CLI and external-adapter boundaries."""
+"""Behavior at the ASGI proxy and single-layer trajectory recording boundaries."""
 
 import asyncio
 import gzip
-import importlib.util
 import json
-import re
-import shlex
-import subprocess
-import sys
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 import httpx
 import pytest
-from click.testing import CliRunner
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from agenteval.cli.main import cli
-from agenteval.onboarding import copy_template, get_onboarding_skill_text, verify_adapter
-from agenteval.protocol import SpanRecord
 from agenteval.protocol.redaction import RedactionConfig, Redactor
 from agenteval.proxy import ProxyConfig, create_proxy_app
 from agenteval.storage import AgentEvalStore
@@ -45,8 +35,7 @@ async def proxy(tmp_path, transport, **config):
         ProxyConfig(
             upstream="http://provider",
             output_path=tmp_path / "trace.jsonl",
-            run_id="r",
-            default_trial_id="t",
+            default_trajectory_id="t",
             **config,
         ),
         transport=transport,
@@ -110,8 +99,7 @@ async def test_chat_json_retry_correlation_redaction_and_passthrough(tmp_path):
         "functions": [{"name": "lookup"}],
     }
     headers = {
-        "X-AgentEval-Run-Id": "override",
-        "x-AGENTeval-trial-ID": "group",
+        "x-AGENTeval-trajectory-ID": "group",
         "X-AgentEval-Parent-Span-Id": "parent",
         "Authorization": "Bearer credential",
         "X-AgentEval-Upstream": "http://ignored",
@@ -121,12 +109,11 @@ async def test_chat_json_retry_correlation_redaction_and_passthrough(tmp_path):
     async with proxy(
         tmp_path, upstream(handle), store_dir=tmp_path / "store", redactor=redactor
     ) as (_, client):
-        assert (await client.get("/health")).json() == {"status": "ok", "run_id": "r"}
+        assert (await client.get("/health")).json() == {"status": "ok"}
         assert (await client.get("/v1/models?q=a%2Fb")).content == b"models"
         client.cookies.clear()
         assert not path.exists()
         for i, expected in enumerate([429, 500, 200, 200, 200]):
-            # Canonical hashing ignores object key order and JSON whitespace.
             body = dict(reversed(body.items()))
             extra = (
                 {"X-AgentEval-Turn-Idx": "10", "X-AgentEval-Retry-Attempt": "6"} if i == 3 else {}
@@ -141,15 +128,12 @@ async def test_chat_json_retry_correlation_redaction_and_passthrough(tmp_path):
                 assert response.content == b"upstream error\n"
     assert urls[0] == "http://provider/v1/models?q=a%2Fb"
     assert all(url.startswith("http://provider/") for url in urls)
-    assert [r["record_type"] for r in records(path)] == ["run_meta"] + ["span"] * 5
+    assert [r["record_type"] for r in records(path)] == ["trajectory_start"] + ["span"] * 5
     calls = spans(path)
     assert [s["turn_idx"] for s in calls] == [0, 1, 2, 10, 11]
     assert [s["payload"]["retry_attempt"] for s in calls] == [0, 1, 2, 6, 0]
     assert [s["status"] for s in calls] == ["error", "error", "ok", "ok", "ok"]
-    assert all(
-        (s["run_id"], s["trial_id"], s["parent_span_id"]) == ("override", "group", "parent")
-        for s in calls
-    )
+    assert all((s["trajectory_id"], s["parent_span_id"]) == ("group", "parent") for s in calls)
     assert [c["payload"]["http_status"] for c in calls[:2]] == [429, 500]
     assert all(c["payload"]["response_received"] is True for c in calls)
     assert calls[0]["payload"]["raw_error"] == {"error": {"message": "password=[REDACTED]"}}
@@ -178,7 +162,7 @@ async def test_chat_json_retry_correlation_redaction_and_passthrough(tmp_path):
         for v in ["credential", "sk-testtesttest", "INTERNAL", "password=private"]
     )
     with AgentEvalStore(tmp_path / "store") as store:
-        stored = store.get_trial_spans("override", "group")
+        stored = store.get_trajectory_spans("group")
         assert len(stored) == 5
         hydrated = store.rehydrate_span_payload(stored[-1])
         assert hydrated["request_headers"] == payload["request_headers"]
@@ -497,359 +481,9 @@ async def test_concurrent_spans_and_restarted_append(tmp_path):
             assert all(r.status_code == 200 for r in replies)
     rows = records(tmp_path / "trace.jsonl")
     assert len(rows) == 16
-    assert rows[0]["record_type"] == "run_meta"
+    assert rows[0]["record_type"] == "trajectory_start"
     assert sorted(r["turn_idx"] for r in rows[1:15]) == list(range(14))
     assert len({r["span_id"] for r in rows[1:]}) == 15
-
-
-def test_skill_budget_and_scaffolds(tmp_path):
-    skill = get_onboarding_skill_text()
-    assert len(skill.split()) <= 1050
-    assert len(skill) / 3.5 <= 1500
-    assert len(re.findall(r"\w+|[^\w\s]", skill)) <= 1450
-    runner = CliRunner()
-    assert runner.invoke(cli, ["onboarding", "show-skill"]).output == skill
-    for template in "ABC":
-        dest = tmp_path / template
-        args = ["onboarding", "init", "--template", template, "--out", str(dest)]
-        assert runner.invoke(cli, args).exit_code == 0
-        assert list(dest.iterdir()) == [dest / "adapter.py"]
-        result = subprocess.run(
-            [sys.executable, dest / "adapter.py", "--help"], capture_output=True
-        )
-        assert result.returncode == 0, result.stderr
-        (dest / "adapter.py").write_text("# adapted\n")
-        assert runner.invoke(cli, args).exit_code != 0
-        assert (dest / "adapter.py").read_text() == "# adapted\n"
-
-
-def write_records(path, *values):
-    path.write_text("".join(json.dumps(v) + "\n" for v in values))
-
-
-def span(kind, span_id, payload, **fields):
-    return {
-        "record_type": "span",
-        "span_type": kind,
-        "run_id": "r",
-        "trial_id": "t",
-        "span_id": span_id,
-        "turn_idx": 0,
-        "payload": payload,
-        **fields,
-    }
-
-
-def test_verifier_reports_all_four_gates_and_repairs(tmp_path):
-    path = tmp_path / "probe.jsonl"
-    tool = span(
-        "tool_call",
-        "tool",
-        {"tool_name": "search"},
-        status="incomplete",
-        parent_span_id="llm",
-        started_at="2025-01-02T00:00:00Z",
-        ended_at="2025-01-01T00:00:00Z",
-    )
-    llm = span(
-        "llm_call",
-        "llm",
-        {"messages": [], "response_message": {"content": "ok"}},
-        parent_span_id="tool",
-        duration_ms=2,
-    )
-    other = span("retrieval", "lookup", {"query": "q"}, trial_id="other", parent_span_id="tool")
-    write_records(path, tool, llm, other)
-    report = verify_adapter(trace=tmp_path)
-    assert not report.passed
-    protocol, completeness, causal, non_invasive = report.gates
-    assert [(g.name, g.status) for g in report.gates] == [
-        ("protocol", "pass"),
-        ("completeness", "fail"),
-        ("causal_closure", "fail"),
-        ("non_invasive", "skipped"),
-    ]
-    assert [i.code for i in protocol.issues] == ["MISSING_TRIAL_END"] * 2
-    incomplete, usage = completeness.issues
-    assert incomplete.code == "INCOMPLETE_SPAN" and incomplete.line_number == 2
-    assert incomplete.span_uri == "eval://r/t/turn/0/span/llm"
-    assert all(
-        word in incomplete.message for word in ["system_prompt", "http_status", incomplete.span_uri]
-    )
-    assert usage.code == "MISSING_USAGE" and usage.severity == "warning"
-    assert sorted(i.code for i in causal.issues) == [
-        "CAUSAL_ERROR",
-        "CAUSAL_ERROR",
-        "MISSING_IS_ERROR",
-        "TEMPORAL_ERROR",
-        "UNCLOSED_SPAN",
-    ]
-    assert all(i.fix_hint and i.span_uri and i.line_number for i in causal.issues)
-    text = CliRunner().invoke(cli, ["verify-adapter", "--trace", str(path)])
-    assert text.exit_code == 1
-    assert "[INCOMPLETE_SPAN]" in text.output and "non_invasive SKIP" in text.output
-    tool.update(parent_span_id=None, status="ok", ended_at=tool["started_at"])
-    tool["payload"]["is_error"] = False
-    llm["payload"].update(system_prompt_ref="sha256:" + "0" * 64, http_status=200)
-    write_records(path, tool, llm)
-    report = verify_adapter(path)
-    assert report.passed
-    assert {i.code for i in report.gates[1].issues} == {"MISSING_TOOL_IO", "MISSING_USAGE"}
-
-
-def test_protocol_diagnostics_recover_and_report_empty_trace(tmp_path):
-    path = tmp_path / "invalid.jsonl"
-    path.write_bytes(b"{\xff}\n{\n{}\n" + b"x" * (16 * 1024 * 1024 + 1) + b"\n")
-    report = verify_adapter(path)
-    assert not report.passed
-    issues = report.gates[0].issues
-    assert [i.code for i in issues] == ["PROTOCOL_ERROR"] * 4 + ["EMPTY_TRACE"]
-    for n, code in enumerate(
-        ["INVALID_UTF8", "MALFORMED_JSON", "SCHEMA_ERROR", "RECORD_TOO_LARGE"]
-    ):
-        assert code in issues[n].message and issues[n].line_number == n + 1
-
-
-def git(repo, *args):
-    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
-
-
-@pytest.fixture
-def sut(tmp_path):
-    # Use a tracked local baseline without committing or changing the source repository.
-    root = Path(__file__).resolve().parents[2]
-    checkout = tmp_path / "sut"
-    subprocess.run(
-        ["git", "clone", "--quiet", "--local", "--no-hardlinks", str(root), str(checkout)],
-        check=True,
-    )
-    return checkout
-
-
-def test_external_python_hook_probe_git_edits_and_ingest(tmp_path, sut):
-    trace = tmp_path / "probe.jsonl"
-    dest = sut / "eval_adapter"
-    (adapter,) = copy_template("B", dest)
-    (dest / "my_probe.py").write_text(
-        "from pathlib import Path\n"
-        "from runpy import run_path\n"
-        "sut = Path(__file__).resolve().parents[1]\n"
-        "format_trial_uri = run_path(str(sut / 'src/agenteval/protocol/utp.py'))['format_trial_uri']\n"
-        "def probe(trace):\n"
-        "    return trace.call_tool(format_trial_uri, {'run_id': 'r', 'trial_id': 't'})\n"
-    )
-    command = shlex.join(
-        [
-            sys.executable,
-            str(adapter),
-            "--entry",
-            "my_probe:probe",
-            "--run-id",
-            "r",
-            "--trial-id",
-            "t",
-        ]
-    )
-    args = [
-        "verify-adapter",
-        "--adapter-cmd",
-        command,
-        "--trace-out",
-        str(trace),
-        "--sut-repo",
-        str(sut),
-        "--json",
-    ]
-    runner = CliRunner()
-    result = runner.invoke(cli, args)
-    assert result.exit_code == 0, result.output
-    report = json.loads(result.output)
-    assert report["probe"]["exit_code"] == 0
-    assert report["passed"] and all(g["status"] == "pass" for g in report["gates"])
-    assert records(trace)[-1]["final_output"] == "eval://r/t"
-    result = runner.invoke(
-        cli, ["ingest", str(trace), "--store-dir", str(tmp_path / "store"), "--json"]
-    )
-    assert result.exit_code == 0 and json.loads(result.output)["diagnostics"] == 0
-    with AgentEvalStore(tmp_path / "store") as store:
-        (row,) = store.get_trial_spans("r", "t")
-        assert store.get_trial("r", "t")["partial"] == 0
-        assert store.rehydrate_span_payload(row)["raw_result"] == "eval://r/t"
-
-
-def test_git_gate_detects_tracked_edits_and_untracked_siblings(tmp_path, sut):
-    trace = tmp_path / "trace.jsonl"
-    write_records(trace, span("retrieval", "s", {"query": "q"}))
-    copy_template("C", sut / "eval_adapter")
-    assert verify_adapter(trace, sut_repo=sut).passed
-    core = sut / "src/agenteval/__init__.py"
-    core.write_text(core.read_text() + "\n# core edit\n")
-    (sut / "eval_adapter_old").write_text("outside")
-    report = verify_adapter(trace, sut_repo=sut)
-    (issue,) = report.gates[-1].issues
-    assert issue.code == "INVASIVE_EDIT"
-    assert "eval_adapter_old" in issue.message and "src/agenteval/__init__.py" in issue.message
-    core.write_bytes(git(sut, "show", "HEAD:src/agenteval/__init__.py").stdout)
-    (sut / "eval_adapter_old").unlink()
-    git(sut, "mv", "src/agenteval/__init__.py", "eval_adapter/renamed.py")
-    (issue,) = verify_adapter(trace, sut_repo=sut).gates[-1].issues
-    assert "src/agenteval/__init__.py" in issue.message
-
-
-def test_probe_requires_fresh_trace_limits_output_and_times_out(tmp_path):
-    trace = tmp_path / "trace.jsonl"
-    write_records(trace, span("retrieval", "s", {"query": "q"}))
-    cmd = shlex.join(
-        [sys.executable, "-c", "import sys; print('x'*50000); print('err',file=sys.stderr)"]
-    )
-    report = verify_adapter(adapter_cmd=cmd, trace_out=trace)
-    assert not report.passed and report.probe.exit_code == 0
-    assert len(report.probe.stdout) < 9000 and report.probe.stderr == "err\n"
-    assert report.gates[0].issues[0].code == "TRACE_NOT_PRODUCED"
-    envelope = (
-        json.dumps(
-            {
-                "record_type": "trial_end",
-                "run_id": "new",
-                "trial_id": "empty",
-                "outcome": "UNSCORED",
-            }
-        )
-        + "\n"
-    )
-    cmd = shlex.join(
-        [sys.executable, "-c", f"with open({str(trace)!r}, 'a') as out: out.write({envelope!r})"]
-    )
-    report = verify_adapter(adapter_cmd=cmd, trace_out=trace)
-    assert not report.passed and "EMPTY_TRACE" in report.format_text()
-    cmd = shlex.join([sys.executable, "-c", "import time; time.sleep(20)"])
-    report = verify_adapter(adapter_cmd=cmd, trace_out=trace, timeout=0.15)
-    assert not report.passed and report.probe.timed_out
-    cmd = shlex.join(
-        [
-            sys.executable,
-            "-c",
-            f"from pathlib import Path; p=Path({str(trace)!r}); p.write_bytes(p.read_bytes()); exit(7)",
-        ]
-    )
-    report = verify_adapter(adapter_cmd=cmd, trace_out=trace)
-    assert not report.passed and report.probe.exit_code == 7
-    assert all(g.status != "fail" for g in report.gates)
-
-
-def load_adapter(template, dest):
-    (path,) = copy_template(template, dest)
-    spec = importlib.util.spec_from_file_location("external_adapter", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def test_shared_proxy_template_correlates_target_and_merges_only_its_trial(tmp_path, monkeypatch):
-    path = tmp_path / "trace.jsonl"
-    sidecar = tmp_path / "sidecar.jsonl"
-    write_records(
-        sidecar,
-        span("retrieval", "a", {"query": "foreign"}, trial_id="another"),
-        span("retrieval", "b", {"query": "ours"}),
-    )
-    adapter = load_adapter("A", tmp_path / "a")
-    script = (
-        "import os,sys,json; h=json.loads(sys.argv[1]); "
-        "assert h['X-AgentEval-Trial-Id']=='t' and h['X-AgentEval-Run-Id']=='r'; "
-        "assert os.environ['OPENAI_BASE_URL']=='http://proxy/v1'; "
-        "assert os.environ['ANTHROPIC_BASE_URL']=='http://proxy'"
-    )
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "adapter",
-            "--proxy",
-            "http://proxy",
-            "--capture",
-            str(sidecar),
-            "--output",
-            str(path),
-            "--run-id",
-            "r",
-            "--trial-id",
-            "t",
-            "--",
-            sys.executable,
-            "-c",
-            script,
-            "{headers}",
-        ],
-    )
-    adapter.main()
-    assert [r["record_type"] for r in records(path)] == [
-        "run_meta",
-        "trial_start",
-        "span",
-        "trial_end",
-    ]
-    assert spans(path)[0]["payload"]["query"] == "ours" and verify_adapter(path).passed
-
-
-def test_http_template_preserves_session_and_imports_real_sidecar_events(tmp_path, monkeypatch):
-    path = tmp_path / "trace.jsonl"
-    sidecar = tmp_path / "sidecar.jsonl"
-    sessions = []
-
-    def service(request):
-        body = json.loads(request.content)
-        turn = int(request.headers["X-AgentEval-Turn-Idx"])
-        sessions.append(body["session_id"])
-        with sidecar.open("a") as out:
-            record = SpanRecord(
-                run_id=request.headers["X-AgentEval-Run-Id"],
-                trial_id=request.headers["X-AgentEval-Trial-Id"],
-                turn_idx=turn,
-                span_type="retrieval",
-                span_id=f"s{turn}",
-                payload={"query": body["message"]},
-            )
-            out.write(record.model_dump_json() + "\n")
-        if turn == 0:
-            return httpx.Response(200, json={"session_id": "assigned"})
-        if turn == 1:
-            return httpx.Response(
-                200,
-                content=sse({"session_id": "resumed"}),
-                headers={"content-type": "text/event-stream"},
-            )
-        return httpx.Response(200, json={"reply": "done"})
-
-    adapter = load_adapter("C", tmp_path / "c")
-    service_client = httpx.Client(transport=httpx.MockTransport(service))
-    monkeypatch.setattr(httpx, "Client", lambda: service_client)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "adapter",
-            "--url",
-            "http://local/service",
-            "--output",
-            str(path),
-            "--message",
-            "one",
-            "--message",
-            "two",
-            "--message",
-            "three",
-            "--session-id",
-            "initial",
-            "--sidecar",
-            str(sidecar),
-        ],
-    )
-    adapter.main()
-    assert sessions == ["initial", "assigned", "resumed"]
-    assert [s["payload"]["query"] for s in spans(path)] == ["one", "two", "three"]
-    assert records(path)[-1]["final_output"] == {"reply": "done"}
-    assert verify_adapter(path).passed
 
 
 async def test_upload_passthrough_preserves_target_and_compressed_response_bytes(tmp_path):
@@ -921,7 +555,6 @@ async def test_terminal_stream_snapshot_usage_and_provider_error(tmp_path, path,
 
 
 async def test_real_httpx_connection_failure(tmp_path):
-    # A missing local Unix socket exercises HTTPX/httpcore without reserving a TCP port.
     transport = httpx.AsyncHTTPTransport(uds=str(tmp_path / "absent.sock"))
     async with proxy(tmp_path, transport) as (_, client):
         response = await client.post("/v1/responses", json={"input": "probe"})

@@ -24,14 +24,14 @@ const shellArg = (s: string) =>
   /^[a-zA-Z0-9_@%+=:,./-]+$/.test(s) ? s : "'" + s.replaceAll("'", "'\"'\"'") + "'"
 
 export default function AnnotationPanel({
-  run,
+  trajectoryId,
   active,
   notes,
   edit,
   removed,
   jump,
 }: {
-  run: string
+  trajectoryId: string
   active: string | null
   notes: Annotation[]
   edit: (draft: NoteDraft | null) => void
@@ -46,8 +46,8 @@ export default function AnnotationPanel({
   const [error, setError] = useState('')
 
   const shown = scope === 'trial' ? notes : notes.filter(n => n.span_uri === active)
-  const preview = useLoad(pack ? JSON.stringify([pack, run]) : null, signal =>
-    api.pack({ ...pack!, run_id: run }, signal),
+  const preview = useLoad(pack ? JSON.stringify([pack, trajectoryId]) : null, signal =>
+    api.pack({ ...pack!, trajectory_id: trajectoryId }, signal),
   )
 
   return (
@@ -177,8 +177,8 @@ export default function AnnotationPanel({
                         value={
                           'agenteval attribution-pack --tag ' +
                           shellArg(t) +
-                          ' --run ' +
-                          shellArg(run)
+                          ' --trajectory ' +
+                          shellArg(trajectoryId)
                         }
                         label={m.annotations.copyTagCmd}
                       />
@@ -261,14 +261,12 @@ export default function AnnotationPanel({
 }
 
 export function NoteEditorModal({
-  run,
-  trial,
+  trajectoryId,
   draft,
   close,
   save,
 }: {
-  run: string
-  trial: string
+  trajectoryId: string
   draft: NoteDraft
   close: () => void
   save: (n: Annotation) => void
@@ -316,8 +314,7 @@ export function NoteEditorModal({
                 ? await api.editNote(source.annotation_id, body)
                 : await api.addNote({
                     ...body,
-                    run_id: run,
-                    trial_id: trial,
+                    trajectory_id: trajectoryId,
                     span_uri: draft.uri,
                   }),
             )
@@ -329,7 +326,7 @@ export function NoteEditorModal({
         }}
       >
         <div className="muted">
-          {m.annotations.target} <code className="mono">{draft.uri ?? `eval://${run}/${trial}`}</code>
+          {m.annotations.target} <code className="mono">{draft.uri ?? `eval://${trajectoryId}`}</code>
         </div>
 
         <div className="field">

@@ -6,12 +6,12 @@ import { errorText, Facts, Field, ms, num, usd } from './shared'
 import { useI18n } from '../i18n'
 
 export default function JudgePanel({
-  run,
+  trajectoryId,
   grades,
   jump,
   onSave,
 }: {
-  run: string
+  trajectoryId: string
   grades: Grade[]
   jump: (uris: string[]) => void
   onSave: (c: Calibration) => void
@@ -24,7 +24,7 @@ export default function JudgePanel({
           {m.judge.title}
           <span className="count-text">{grades.length}</span>
         </h2>
-        <a className="btn compact" download href={api.calibrationDownload(run)}>
+        <a className="btn compact" download href={api.calibrationDownload(trajectoryId)}>
           <Download size={14} />
           {m.judge.exportCalibrations}
         </a>

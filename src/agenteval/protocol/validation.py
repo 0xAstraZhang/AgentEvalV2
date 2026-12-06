@@ -16,10 +16,7 @@ from .utp import UtpRecord, parse_utp_record
 
 DEFAULT_MAX_RECORD_BYTES = 16 * 1024 * 1024
 Code = Literal["RECORD_TOO_LARGE", "INVALID_UTF8", "MALFORMED_JSON", "SCHEMA_ERROR"]
-_IDS = {
-    k: re.compile(rb'"' + k.encode() + rb'"\s*:\s*"([A-Za-z0-9._-]+)"')
-    for k in ("run_id", "trial_id")
-}
+_TRAJ_ID = re.compile(rb'"trajectory_id"\s*:\s*"([A-Za-z0-9._-]+)"')
 
 
 @dataclass(frozen=True)
@@ -29,13 +26,13 @@ class StreamDiagnostic:
     severity: str
     code: Code
     message: str
-    run_id: str | None = None
-    trial_id: str | None = None
+    trajectory_id: str | None = None
 
 
 def _diagnostic(path: Path, number: int, line: bytearray, code: Code, message: str):
-    ids = {k: m[1].decode() for k, pattern in _IDS.items() if (m := pattern.search(line))}
-    return StreamDiagnostic(str(path), number, "error", code, message, **ids)
+    match = _TRAJ_ID.search(line)
+    trajectory_id = match[1].decode() if match else None
+    return StreamDiagnostic(str(path), number, "error", code, message, trajectory_id=trajectory_id)
 
 
 def _finite(number: str) -> float:
@@ -63,20 +60,18 @@ def _decode(path: Path, number: int, line: bytearray) -> UtpRecord | StreamDiagn
         # Pydantic's rendered error includes the original input (possibly a secret).
         first = exc.errors(include_url=False, include_input=False)[0]
         location = ".".join(str(part) for part in first["loc"])[:160] or "record"
-        # Successfully decoded envelopes take precedence over nested metadata IDs.
-        ids = {}
+        trajectory_id = None
         if isinstance(raw, dict):
-            for key in _IDS:
-                value = raw.get(key)
-                if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._-]+", value):
-                    ids[key] = value
+            value = raw.get("trajectory_id")
+            if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._-]+", value):
+                trajectory_id = value
         return StreamDiagnostic(
             str(path),
             number,
             "error",
             "SCHEMA_ERROR",
             f"Invalid {location} ({first['type']})",
-            **ids,
+            trajectory_id=trajectory_id,
         )
 
 

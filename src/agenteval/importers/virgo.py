@@ -1,4 +1,4 @@
-"""Convert Virgo session transcripts into Universal Trace Protocol v1 records."""
+"""Convert Virgo session transcripts into Universal Trace Protocol v2 trajectory records."""
 
 from __future__ import annotations
 
@@ -11,12 +11,11 @@ from typing import Any
 
 from agenteval.protocol import (
     Outcome,
-    RunMetaRecord,
     SpanRecord,
     SpanStatus,
     SpanType,
-    TrialEndRecord,
-    TrialStartRecord,
+    TrajectoryEndRecord,
+    TrajectoryStartRecord,
     UtpRecord,
 )
 from agenteval.protocol.utp import canonical_json
@@ -123,12 +122,6 @@ def discover_virgo_sessions(path: Path) -> list[Path]:
     if not sessions:
         raise ValueError(f"No Virgo session.jsonl files found under {path}")
     return sessions
-
-
-def default_virgo_run_id(path: Path) -> str:
-    """Derive a default UTP run_id from a Virgo file or directory path."""
-    name = path.parent.name if path.is_file() else path.name
-    return sanitize_trace_id(name, "virgo-run")
 
 
 def _parse_iso(value: str | None) -> datetime | None:
@@ -363,8 +356,7 @@ def _read_session_lines(session_path: Path) -> tuple[list[dict[str, Any]], bool]
 
 
 def _build_llm_span(
-    run_id: str,
-    trial_id: str,
+    trajectory_id: str,
     attempt: _AttemptState,
     session_dir: Path,
     offset: timedelta | None,
@@ -459,8 +451,7 @@ def _build_llm_span(
         metadata["stop_reason"] = attempt.stop_reason
 
     span = SpanRecord(
-        run_id=run_id,
-        trial_id=trial_id,
+        trajectory_id=trajectory_id,
         turn_idx=attempt.turn_idx,
         span_id=span_id,
         span_type=SpanType.LLM_CALL,
@@ -475,8 +466,7 @@ def _build_llm_span(
 
 
 def _build_tool_span(
-    run_id: str,
-    trial_id: str,
+    trajectory_id: str,
     turn_idx: int,
     parent_span_id: str | None,
     call_id: str | None,
@@ -508,8 +498,7 @@ def _build_tool_span(
 
     metadata = {"details": details} if details else {}
     return SpanRecord(
-        run_id=run_id,
-        trial_id=trial_id,
+        trajectory_id=trajectory_id,
         turn_idx=turn_idx,
         span_id=span_id,
         parent_span_id=parent_span_id,
@@ -524,9 +513,13 @@ def _build_tool_span(
 
 
 def convert_virgo_session(
-    session_path: Path, run_id: str, trial_id: str
+    session_path: Path,
+    trajectory_id: str,
+    *,
+    source_label: str | None = None,
+    workspace_cwd: str | None = None,
 ) -> list[UtpRecord]:
-    """Convert one Virgo `session.jsonl` + `responses/*.body` into UTP v1 records."""
+    """Convert one Virgo `session.jsonl` + `responses/*.body` into UTP v2 records."""
     records, malformed = _read_session_lines(session_path)
     if not records or records[0].get("type") != "session":
         raise ValueError(f"Invalid Virgo session header in {session_path}")
@@ -534,8 +527,8 @@ def convert_virgo_session(
     header = records[0]
     session_dir = session_path.parent
     offset = _infer_tz_offset(records)
-    session_id = str(header.get("id") or trial_id)
-    cwd = header.get("cwd")
+    session_id = str(header.get("id") or trajectory_id)
+    cwd = header.get("cwd") or workspace_cwd
 
     user_texts: list[str] = []
     all_times: list[datetime] = []
@@ -561,7 +554,7 @@ def convert_virgo_session(
         if current_attempt is None:
             return
         span, raw_calls = _build_llm_span(
-            run_id, trial_id, current_attempt, session_dir, offset, used_span_ids
+            trajectory_id, current_attempt, session_dir, offset, used_span_ids
         )
         spans.append(span)
         msg = current_attempt.assistant_msg or {}
@@ -669,8 +662,7 @@ def convert_virgo_session(
                     else transcript_tool_args.get(cid)
                 )
                 tool_span = _build_tool_span(
-                    run_id,
-                    trial_id,
+                    trajectory_id,
                     turn_idx,
                     parent_span_id,
                     cid,
@@ -699,15 +691,28 @@ def convert_virgo_session(
         else None
     )
 
-    first_prompt = " ".join(user_texts[0].split()).replace("/", " ") if user_texts else ""
-    task_id = f"{session_id} · {first_prompt[:48]}" if first_prompt else session_id
+    first_prompt = " ".join(user_texts[0].split()) if user_texts else ""
+    title = first_prompt[:120] if first_prompt else session_id
+    task_id = first_prompt.replace("/", " ")[:80] if first_prompt else session_id
     partial = malformed or active_run_depth > 0 or has_unclosed_attempt or bool(pending_tool_calls)
     outcome = Outcome.ERROR if last_ended_in_error else Outcome.UNSCORED
 
-    start_record = TrialStartRecord(
-        run_id=run_id,
-        trial_id=trial_id,
+    base_meta = {
+        k: v
+        for k, v in {
+            "source_format": "virgo_session",
+            "session_id": session_id,
+            "cwd": cwd,
+            "source_path": source_label,
+        }.items()
+        if v is not None
+    }
+    start_record = TrajectoryStartRecord(
+        trajectory_id=trajectory_id,
+        title=title,
         task_id=task_id,
+        source_format="virgo_session",
+        sut_name="virgo",
         started_at=start_dt.isoformat() if start_dt else None,
         input_payload={
             "prompt": user_texts[0] if user_texts else None,
@@ -715,11 +720,10 @@ def convert_virgo_session(
             "cwd": cwd,
             "session_id": session_id,
         },
-        metadata={"source_format": "virgo_session", "session_id": session_id},
+        metadata=base_meta,
     )
-    end_record = TrialEndRecord(
-        run_id=run_id,
-        trial_id=trial_id,
+    end_record = TrajectoryEndRecord(
+        trajectory_id=trajectory_id,
         ended_at=end_dt.isoformat() if end_dt else None,
         duration_ms=duration_ms,
         outcome=outcome,
@@ -742,44 +746,39 @@ def _read_workspace_meta(path: Path) -> dict[str, Any]:
         return {}
 
 
+def _trajectory_id_for_session(session_path: Path) -> str:
+    if session_path.name == "session.jsonl":
+        return session_path.parent.name
+    session_id = read_virgo_session_id(session_path)
+    return session_path.stem or session_id or "virgo-session"
+
+
 def write_virgo_as_utp_dir(
     source: Path,
     dest_dir: Path,
     *,
-    run_id: str | None = None,
     source_label: str | None = None,
-) -> tuple[str, list[Path]]:
-    """Convert Virgo session(s) under `source` into per-trial UTP JSONL files in `dest_dir`."""
+) -> list[Path]:
+    """Convert Virgo session(s) under `source` into per-trajectory UTP v2 JSONL files."""
     sessions = discover_virgo_sessions(source)
-    resolved_run = run_id or default_virgo_run_id(source)
     ws_meta = _read_workspace_meta(source)
-    created_dt = _epoch_to_utc(ws_meta.get("created_at"))
-    meta_record = RunMetaRecord(
-        run_id=resolved_run,
-        created_at=created_dt.isoformat() if created_dt else None,
-        sut_name="virgo",
-        metadata={
-            k: v
-            for k, v in {
-                "source_format": "virgo_session",
-                "cwd": ws_meta.get("cwd"),
-                "source_path": source_label if source_label is not None else str(source.resolve()),
-            }.items()
-            if v is not None
-        },
-    )
+    workspace_cwd = ws_meta.get("cwd") if isinstance(ws_meta.get("cwd"), str) else None
+    resolved_source_label = source_label if source_label is not None else str(source.resolve())
 
     dest_dir.mkdir(parents=True, exist_ok=True)
-    used_trials: set[str] = set()
+    used_ids: set[str] = set()
     written: list[Path] = []
-    for idx, session_path in enumerate(sessions):
-        trial_id = _unique_id(session_path.parent.name, used_trials)
-        records = convert_virgo_session(session_path, resolved_run, trial_id)
-        out_path = dest_dir / f"{trial_id}.jsonl"
+    for session_path in sessions:
+        trajectory_id = _unique_id(_trajectory_id_for_session(session_path), used_ids)
+        records = convert_virgo_session(
+            session_path,
+            trajectory_id,
+            source_label=resolved_source_label,
+            workspace_cwd=workspace_cwd,
+        )
+        out_path = dest_dir / f"{trajectory_id}.jsonl"
         with out_path.open("w", encoding="utf-8") as stream:
-            if idx == 0:
-                stream.write(meta_record.model_dump_json() + "\n")
             for record in records:
                 stream.write(record.model_dump_json() + "\n")
         written.append(out_path)
-    return resolved_run, written
+    return written

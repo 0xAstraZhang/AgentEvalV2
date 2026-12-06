@@ -800,7 +800,7 @@ export default function MessageInspector({
                     hint={`${m.inspector.tokenInput}: ${num(d.network_usage.input_tokens)} · ${m.inspector.tokenOutput}: ${num(d.network_usage.output_tokens)}${d.network_usage.reasoning_tokens !== null ? ` · ${m.inspector.tokenReasoning}: ${num(d.network_usage.reasoning_tokens)}` : ''}`}
                   />
                   <MetricCell
-                    label={m.dashboard.colCacheHit}
+                    label={m.compare.metricCacheHit}
                     value={pct(d.network_usage.cache_hit_rate)}
                   />
                 </div>

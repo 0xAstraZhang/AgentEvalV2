@@ -44,10 +44,18 @@ export const signed = (v: number | null, precision = 2) =>
 export const formatInterval = (interval: Interval, fmt: (v: number | null) => string) =>
   interval[0] === null && interval[1] === null ? '-' : `[${fmt(interval[0])}, ${fmt(interval[1])}]`
 
+export const fmtTimestamp = (iso: string | null) => {
+  if (!iso) return '-'
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return iso
+  const pad = (v: number) => String(v).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
 export const spanName = (span: Span, spanTypes: Record<SpanKind, string>) =>
   span.tool_name || span.model || spanTypes[span.span_type]
 
-export type OpenReader = (run: string, trial: string, span?: string) => void
+export type OpenReader = (trajectoryId: string, span?: string) => void
 
 // Associate results with their request identity even during the render before effect cleanup.
 export function useLoad<T>(key: string | null, read: (signal: AbortSignal) => Promise<T>) {

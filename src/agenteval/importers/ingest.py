@@ -8,9 +8,6 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from typing import Any, Literal
 
-from pydantic import ValidationError
-
-from agenteval.protocol import RunMetaRecord
 from agenteval.protocol.redaction import RedactionConfig, Redactor
 from agenteval.protocol.validation import DEFAULT_MAX_RECORD_BYTES
 from agenteval.storage import AgentEvalStore, IngestDiagnosticSummary, IngestReport
@@ -33,8 +30,7 @@ MAX_UPLOAD_BYTES = 256 * 1024 * 1024
 class IngestSummary:
     report: IngestReport
     detected_format: Literal["utp", "virgo"]
-    run_ids: list[str]
-    trials: list[dict[str, str]]
+    trajectory_ids: list[str]
     diagnostic_samples: list[IngestDiagnosticSummary]
     skipped_files: int = 0
 
@@ -42,29 +38,10 @@ class IngestSummary:
         return {
             **asdict(self.report),
             "detected_format": self.detected_format,
-            "run_ids": self.run_ids,
-            "imported_trials": self.trials,
+            "trajectory_ids": self.trajectory_ids,
             "diagnostic_samples": [asdict(item) for item in self.diagnostic_samples],
             "skipped_files": self.skipped_files,
         }
-
-
-def normalize_run_id(run_id: str | None, *, allow_blank: bool = False) -> str | None:
-    """Validate optional run_id against the UTP TraceId pattern."""
-    if run_id is None:
-        return None
-    cleaned = run_id.strip()
-    if not cleaned:
-        if allow_blank:
-            return None
-        raise ValueError("Invalid run_id: use only letters, digits, '.', '_', or '-'")
-    try:
-        RunMetaRecord(run_id=cleaned)
-    except ValidationError as exc:
-        raise ValueError(
-            "Invalid run_id: use only letters, digits, '.', '_', or '-'"
-        ) from exc
-    return cleaned
 
 
 def build_redactor(
@@ -89,7 +66,6 @@ def ingest_source(
     path: Path,
     *,
     source_format: IngestFormat = "auto",
-    run_id: str | None = None,
     redactor: Redactor | None = None,
     max_record_bytes: int = DEFAULT_MAX_RECORD_BYTES,
     source_root: Path | None = None,
@@ -97,8 +73,7 @@ def ingest_source(
     source_label: str | None = None,
     skipped_files: int = 0,
 ) -> IngestSummary:
-    """Ingest a UTP JSONL or Virgo session file/directory into `store`."""
-    resolved_run_id = normalize_run_id(run_id)
+    """Ingest a UTP v2 JSONL or Virgo session file/directory into `store`."""
     if not path.exists():
         raise ValueError(f"Path does not exist: {path}")
     active_redactor = redactor or Redactor()
@@ -106,19 +81,13 @@ def ingest_source(
     if use_virgo:
         with TemporaryDirectory() as tmp_dir:
             tmp_path = Path(tmp_dir)
-            resolved_run, _ = write_virgo_as_utp_dir(
-                path,
-                tmp_path,
-                run_id=resolved_run_id,
-                source_label=source_label,
-            )
+            write_virgo_as_utp_dir(path, tmp_path, source_label=source_label)
             result = store.ingest_path_detailed(
                 tmp_path,
                 redactor=active_redactor,
                 max_record_bytes=max_record_bytes,
-                run_id_override=resolved_run_id,
                 source_root=tmp_path,
-                source_prefix=f"virgo:{resolved_run}",
+                source_prefix="virgo",
             )
         detected: Literal["utp", "virgo"] = "virgo"
     else:
@@ -126,7 +95,6 @@ def ingest_source(
             path,
             redactor=active_redactor,
             max_record_bytes=max_record_bytes,
-            run_id_override=resolved_run_id,
             source_root=source_root,
             source_prefix=source_prefix,
         )
@@ -134,8 +102,7 @@ def ingest_source(
     return IngestSummary(
         report=result.report,
         detected_format=detected,
-        run_ids=result.run_ids,
-        trials=[{"run_id": r, "trial_id": t} for r, t in result.trials],
+        trajectory_ids=result.trajectory_ids,
         diagnostic_samples=result.diagnostic_samples,
         skipped_files=skipped_files,
     )

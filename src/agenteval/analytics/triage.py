@@ -12,13 +12,12 @@ from agenteval.protocol.utp import Outcome
 from agenteval.storage import AgentEvalStore
 
 from . import read_snapshot
-from .stats import require_run
 
 
 @dataclass
 class TriageCard:
-    run_id: str
-    trial_id: str
+    trajectory_id: str
+    title: str | None
     task_id: str | None
     outcome: str
     partial: bool
@@ -40,7 +39,7 @@ class TriageCard:
     annotations: list
 
 
-_CARD_COLUMNS = """run_id, trial_id, task_id, outcome, partial, duration_ms, total_input_tokens,
+_CARD_COLUMNS = """trajectory_id, title, task_id, outcome, partial, duration_ms, total_input_tokens,
     total_output_tokens, has_missing_tokens, turn_count, span_count, tool_error_count, llm_error_count"""
 
 
@@ -52,15 +51,15 @@ def _arg_hash(encoded):
     return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
 
 
-def _compact_spans(store, run, trial, through):
+def _compact_spans(store, trajectory_id, through):
     store.db.create_function("ae_arg_hash", 1, _arg_hash, deterministic=True)
     sql = """SELECT uri, turn_idx, span_type, tool_name, is_error, duration_ms, error_signature,
                 ttft_ms, model, input_tokens,
                 CASE WHEN span_type='tool_call' THEN COALESCE(
                     json_extract(payload_json,'$.raw_arguments_blob_ref'),
                     ae_arg_hash(payload_json -> '$.raw_arguments')) END AS args_key
-             FROM spans WHERE run_id=? AND trial_id=?"""
-    params = [run, trial]
+             FROM spans WHERE trajectory_id=?"""
+    params = [trajectory_id]
     if through is not None:
         sql += " AND (turn_idx, seq_idx) <= (?,?)"
         params.extend(through)
@@ -155,9 +154,9 @@ def _jumps(llms):
     return jumps
 
 
-def judge_deductions(store, run, trial):
+def judge_deductions(store, trajectory_id):
     deductions = []
-    for grade in store.list_grades(run, trial):
+    for grade in store.list_grades(trajectory_id):
         for d in json.loads(grade["dimensions_json"]):
             score, maximum = d["score"], d["max_score"]
             if d["passed"] is False or (
@@ -179,13 +178,13 @@ def judge_deductions(store, run, trial):
     return deductions
 
 
-def trial_card(store, trial, *, through=None):
+def trajectory_card(store, trajectory, *, through=None):
     """Build one card, optionally restricting the causal path to an inclusive (turn, seq)."""
-    run, tid = trial["run_id"], trial["trial_id"]
-    rows = _compact_spans(store, run, tid, through)
+    tid = trajectory["trajectory_id"]
+    rows = _compact_spans(store, tid, through)
     tools = [r for r in rows if r["span_type"] == "tool_call"]
     llms = [r for r in rows if r["span_type"] == "llm_call"]
-    metadata = {k.strip(): trial[k.strip()] for k in _CARD_COLUMNS.split(",")}
+    metadata = {k.strip(): trajectory[k.strip()] for k in _CARD_COLUMNS.split(",")}
     for flag in ("partial", "has_missing_tokens"):
         metadata[flag] = bool(metadata[flag])
     return TriageCard(
@@ -198,32 +197,47 @@ def trial_card(store, trial, *, through=None):
         slowest_llm=_slowest(llms, ("ttft_ms", "model")),
         slowest_tool=_slowest(tools, ("tool_name", "is_error")),
         context_jumps=_jumps(llms),
-        judge_deductions=judge_deductions(store, run, tid),
+        judge_deductions=judge_deductions(store, tid),
         annotations=[
             dict(
                 annotation_id=a["annotation_id"],
                 tags=json.loads(a["tags_json"]),
                 span_uri=a["span_uri"],
             )
-            for a in store.list_annotations(run, tid)
+            for a in store.list_annotations(tid)
         ],
     )
 
 
 @read_snapshot
-def triage_run(
+def triage_trajectories(
     store: AgentEvalStore,
-    run_id: str,
     *,
+    trajectory_ids: Sequence[str] | None = None,
     failures_only: bool = False,
     outcome: str | None = None,
     include_partial: bool = True,
     limit: int = 20,
 ) -> list[TriageCard]:
-    require_run(store, run_id)
     if limit < 0:
         raise ValueError("limit must be non-negative")
-    filters, params = ["run_id=?"], [run_id]
+    filters: list[str] = []
+    params: list = []
+    if trajectory_ids:
+        unique_ids = list(dict.fromkeys(trajectory_ids))
+        placeholders = ",".join("?" for _ in unique_ids)
+        found = {
+            r[0]
+            for r in store.db.execute(
+                f"SELECT trajectory_id FROM trajectories WHERE trajectory_id IN ({placeholders})",
+                unique_ids,
+            )
+        }
+        missing = [tid for tid in unique_ids if tid not in found]
+        if missing:
+            raise KeyError(missing[0])
+        filters.append(f"trajectory_id IN ({placeholders})")
+        params.extend(unique_ids)
     if failures_only:
         filters.append("(outcome != 'PASS' OR partial=1)")
     if outcome is not None:
@@ -231,10 +245,15 @@ def triage_run(
         params.append(Outcome(outcome).value)
     if not include_partial:
         filters.append("partial=0")
-    sql = f"SELECT {_CARD_COLUMNS} FROM trials WHERE " + " AND ".join(filters)
-    sql += " ORDER BY CASE WHEN outcome IN ('FAIL','ERROR','TIMEOUT') THEN 0 WHEN outcome!='PASS' OR partial THEN 1 ELSE 2 END, trial_id LIMIT ?"
-    trials = store.db.execute(sql, [*params, limit]).fetchall()
-    return [trial_card(store, row) for row in trials]
+    where = " WHERE " + " AND ".join(filters) if filters else ""
+    sql = f"SELECT {_CARD_COLUMNS} FROM trajectories{where}"
+    sql += (
+        " ORDER BY CASE WHEN outcome IN ('FAIL','ERROR','TIMEOUT') THEN 0 "
+        "WHEN outcome!='PASS' OR partial THEN 1 ELSE 2 END, "
+        "COALESCE(started_at, created_at) DESC, trajectory_id LIMIT ?"
+    )
+    rows = store.db.execute(sql, [*params, limit]).fetchall()
+    return [trajectory_card(store, row) for row in rows]
 
 
 def format_triage_text(cards: Sequence[TriageCard]) -> str:
@@ -244,10 +263,11 @@ def format_triage_text(cards: Sequence[TriageCard]) -> str:
         def ms(v):
             return "?" if v is None else f"{v:g}"
 
+        label = c.title or c.task_id or ""
         lines = [
-            f"eval://{c.run_id}/{c.trial_id} {c.outcome}"
+            f"eval://{c.trajectory_id} {c.outcome}"
             + (" PARTIAL" if c.partial else "")
-            + f" task={c.task_id}",
+            + (f" title={label}" if label else ""),
             f"{c.turn_count} turns / {c.span_count} spans | {ms(c.duration_ms)}ms | "
             f"tokens in/out {ms(c.total_input_tokens)}/{ms(c.total_output_tokens)}"
             + (" (incomplete)" if c.has_missing_tokens else "")
@@ -261,9 +281,9 @@ def format_triage_text(cards: Sequence[TriageCard]) -> str:
             )
         for key, slow in (("LLM", c.slowest_llm), ("tool", c.slowest_tool)):
             if slow:
-                label = slow.get("model") if key == "LLM" else slow["tool_name"]
+                slow_label = slow.get("model") if key == "LLM" else slow["tool_name"]
                 lines.append(
-                    f"Slowest {key} {label or '?'} {slow['duration_ms']:g}ms {slow['uri']}"
+                    f"Slowest {key} {slow_label or '?'} {slow['duration_ms']:g}ms {slow['uri']}"
                     + (f" TTFT={ms(slow['ttft_ms'])}ms" if key == "LLM" else "")
                 )
         for loop in c.spin_loops[:3]:

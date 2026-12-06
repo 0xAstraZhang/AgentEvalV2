@@ -95,14 +95,18 @@ function buildConversationTurns(model: TrajectoryModel, data: Waterfall): ConvTu
     }
   }
 
-  // If trial has string final_output and the last turn has a truncated final reply, use it immediately.
-  if (typeof data.trial.final_output === 'string' && data.trial.final_output.trim() && turns.length) {
+  // If trajectory has string final_output and the last turn has a truncated final reply, use it immediately.
+  if (
+    typeof data.trajectory.final_output === 'string' &&
+    data.trajectory.final_output.trim() &&
+    turns.length
+  ) {
     const lastTurn = turns[turns.length - 1]
     const lastReply = lastTurn.replies[lastTurn.replies.length - 1]
     if (lastReply && lastReply.isFinal && lastReply.hasMore) {
       const prefix = lastReply.fallbackText.slice(0, 40)
-      if (data.trial.final_output.trim().startsWith(prefix)) {
-        lastReply.fallbackText = data.trial.final_output.trim()
+      if (data.trajectory.final_output.trim().startsWith(prefix)) {
+        lastReply.fallbackText = data.trajectory.final_output.trim()
         lastReply.hasMore = false
       }
     }

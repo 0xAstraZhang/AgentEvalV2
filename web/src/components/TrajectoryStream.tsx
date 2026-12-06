@@ -419,7 +419,7 @@ export default function TrajectoryStream({
                 setQuery('')
               }}
             >
-              {m.dashboard.clearFilters}
+              {m.explorer.clearFilters}
             </button>
           </div>
         )}

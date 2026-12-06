@@ -1,4 +1,4 @@
-"""Behavioral invariants at the UTP, storage, and CLI boundaries."""
+"""Behavioral invariants at the UTP v2, single-layer storage, and CLI boundaries."""
 
 import hashlib
 import json
@@ -12,13 +12,14 @@ from time import perf_counter
 import pytest
 from pydantic import ValidationError
 
+from agenteval._config import default_store_dir, resolve_store_dir
 from agenteval.protocol import (
     GradeRecord,
     LlmCallPayload,
     ParsedUri,
     compute_task_digest,
     format_span_uri,
-    format_trial_uri,
+    format_trajectory_uri,
     format_turn_uri,
     parse_eval_uri,
     parse_utp_record,
@@ -27,11 +28,11 @@ from agenteval.protocol.redaction import MASK, RedactionConfig, Redactor
 from agenteval.protocol.validation import StreamDiagnostic, iter_utp_jsonl
 from agenteval.storage import AgentEvalStore
 
-RUN, TRIAL = "Run_1.2", "trial-a"
+TRAJ = "traj_1.2-a"
 
 
 def record(kind, **fields):
-    return {"record_type": kind, "run_id": RUN, "trial_id": TRIAL, **fields}
+    return {"schema_version": "utp/2.0", "record_type": kind, "trajectory_id": TRAJ, **fields}
 
 
 def span(kind="llm_call", payload=None, **fields):
@@ -58,30 +59,51 @@ def store(tmp_path):
         yield ledger
 
 
+def test_default_store_dir_is_fixed_to_home_regardless_of_cwd(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    other_cwd = tmp_path / "other"
+    other_cwd.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("AGENTEVAL_STORE_DIR", raising=False)
+    monkeypatch.chdir(other_cwd)
+
+    expected = (fake_home / ".agenteval").resolve()
+    assert default_store_dir() == expected
+    assert resolve_store_dir(None) == expected
+
+    env_dir = tmp_path / "from-env"
+    monkeypatch.setenv("AGENTEVAL_STORE_DIR", str(env_dir))
+    assert resolve_store_dir(None) == env_dir.resolve()
+    explicit_dir = tmp_path / "explicit"
+    assert resolve_store_dir(explicit_dir) == explicit_dir.resolve()
+
+
 def test_canonical_addresses_round_trip_and_reject_ambiguous_components():
-    trial = format_trial_uri(RUN, TRIAL)
-    turn = format_turn_uri(RUN, TRIAL, 0)
-    uri = format_span_uri(RUN, TRIAL, 0, "s1")
-    assert uri == "eval://Run_1.2/trial-a/turn/0/span/s1"
-    assert parse_eval_uri(trial) == ParsedUri(RUN, TRIAL)
-    assert parse_eval_uri(turn) == ParsedUri(RUN, TRIAL, 0)
-    assert parse_eval_uri(uri) == ParsedUri(RUN, TRIAL, 0, "s1")
+    traj = format_trajectory_uri(TRAJ)
+    turn = format_turn_uri(TRAJ, 0)
+    uri = format_span_uri(TRAJ, 0, "s1")
+    assert uri == f"eval://{TRAJ}/turn/0/span/s1"
+    assert parse_eval_uri(traj) == ParsedUri(TRAJ)
+    assert parse_eval_uri(turn) == ParsedUri(TRAJ, 0)
+    assert parse_eval_uri(uri) == ParsedUri(TRAJ, 0, "s1")
     for bad in ["a/b", "a%2Fb", "", "space here", "a\n", "a?b", "非ascii"]:
         with pytest.raises(ValueError):
-            format_span_uri(RUN, TRIAL, 0, bad)
+            format_span_uri(TRAJ, 0, bad)
         with pytest.raises(ValueError):
-            format_trial_uri(bad, TRIAL)
+            format_trajectory_uri(bad)
         with pytest.raises(ValueError):
-            parse_utp_record(span(trial_id=bad))
+            parse_utp_record(span(trajectory_id=bad))
     for bad_turn in [True, -1, "0"]:
         with pytest.raises(ValueError):
-            format_turn_uri(RUN, TRIAL, bad_turn)
+            format_turn_uri(TRAJ, bad_turn)
     for bad_uri in [
         uri + "/",
         uri + "#x",
         uri + "\n",
-        trial + "/turn/-1",
-        "https://r/t",
+        traj + "/turn/-1",
+        "https://t",
+        "eval://r/t",
         "eval://r/t/s",
     ]:
         with pytest.raises(ValueError):
@@ -93,7 +115,7 @@ def test_wire_types_preserve_unobserved_metrics_and_validate_each_payload():
         span(payload={"input_tokens": None, "output_tokens": 0, "domain": {"k": 1}})
     )
     assert isinstance(s.typed_payload(), LlmCallPayload)
-    assert s.uri == format_span_uri(RUN, TRIAL, 0, "s1")
+    assert s.uri == format_span_uri(TRAJ, 0, "s1")
     assert s.payload["domain"] == {"k": 1}
     assert s.payload["output_tokens"] == 0
     assert all(
@@ -108,7 +130,7 @@ def test_wire_types_preserve_unobserved_metrics_and_validate_each_payload():
     )
     invalid = [
         span(duration_ms=-1),
-        record("trial_end", outcome="PASS", duration_ms=-1),
+        record("trajectory_end", outcome="PASS", duration_ms=-1),
         span(payload={"input_tokens": -1}),
         span(payload={"output_tokens": "0"}),
         span(payload={"ttft_ms": -1}),
@@ -121,7 +143,7 @@ def test_wire_types_preserve_unobserved_metrics_and_validate_each_payload():
             "guardrail",
             {"guardrail_name": "g", "triggered": True, "direction": "side", "action": "block"},
         ),
-        span(schema_version="utp/2.0"),
+        span(schema_version="utp/1.0"),
     ]
     for raw in invalid:
         with pytest.raises(ValidationError):
@@ -194,9 +216,9 @@ def test_redaction_masks_credentials_and_preserves_telemetry():
 
 def test_reader_bounds_memory_recovers_and_attributes_diagnostics(tmp_path, store):
     trace = tmp_path / "broken.jsonl"
-    prefix = b'{"run_id":"Run_1.2","trial_id":"trial-a","value":"'
+    prefix = f'{{"trajectory_id":"{TRAJ}","value":"'.encode()
     with trace.open("wb") as stream:
-        stream.write((json.dumps(record("trial_start", task_id="a")) + "\n").encode())
+        stream.write((json.dumps(record("trajectory_start", task_id="a")) + "\n").encode())
         stream.write(prefix)
         for _ in range(128):
             stream.write(b"x" * 65536)
@@ -205,7 +227,7 @@ def test_reader_bounds_memory_recovers_and_attributes_diagnostics(tmp_path, stor
             prefix + b"\n" + json.dumps(span(payload={"input_tokens": -1})).encode() + b"\n"
         )
         stream.write(json.dumps(span()).encode() + b"\n")
-        stream.write(json.dumps(record("trial_end", outcome="PASS")).encode() + b"\n")
+        stream.write(json.dumps(record("trajectory_end", outcome="PASS")).encode() + b"\n")
         stream.write(prefix)  # Truncated final record without newline.
     tracemalloc.start()
     try:
@@ -222,14 +244,14 @@ def test_reader_bounds_memory_recovers_and_attributes_diagnostics(tmp_path, stor
         (5, "SCHEMA_ERROR"),
         (8, "MALFORMED_JSON"),
     ]
-    assert all((d.run_id, d.trial_id) == (RUN, TRIAL) for d in issues)
+    assert all(d.trajectory_id == TRAJ for d in issues)
     for _ in range(2):
         report = store.ingest_path(trace, max_record_bytes=256)
-        assert report.diagnostics == len(store.list_diagnostics(RUN, TRIAL)) == 5
-        trial = store.get_trial(RUN, TRIAL)
-        assert (trial["outcome"], trial["partial"], trial["span_count"]) == ("PASS", 1, 1)
-    write_trace(trace, record("trial_end", outcome="PASS"))
-    assert store.ingest_path(trace).partial_trials == 0
+        assert report.diagnostics == len(store.list_diagnostics(TRAJ)) == 5
+        traj = store.get_trajectory(TRAJ)
+        assert (traj["outcome"], traj["partial"], traj["span_count"]) == ("PASS", 1, 1)
+    write_trace(trace, record("trajectory_end", outcome="PASS"))
+    assert store.ingest_path(trace).partial_trajectories == 0
     assert not store.list_diagnostics()
 
 
@@ -239,7 +261,7 @@ def test_reader_exact_boundary_and_oversized_unterminated_tail(tmp_path):
     path.write_bytes(data + b"\n   \r\n" + data + b" ")
     for size in (1, len(data), len(data) + 1, 65536):
         valid, invalid = iter_utp_jsonl(path, max_record_bytes=len(data), chunk_size=size)
-        assert valid.uri == format_span_uri(RUN, TRIAL, 0, "s1")
+        assert valid.uri == format_span_uri(TRAJ, 0, "s1")
         assert (invalid.code, invalid.line_number) == ("RECORD_TOO_LARGE", 3)
 
 
@@ -258,7 +280,6 @@ def test_blob_dedup_round_trip_page_and_prompt_diff(tmp_path, store):
         for i in range(10)
     ]
     calls.append(span(payload={"system_prompt": updated}, turn_idx=10))
-    # These two fields deliberately have identical bytes but different wire types.
     raw_json = json.dumps({"x": text}, ensure_ascii=False, separators=(",", ":"))
     tool = span(
         "tool_call",
@@ -272,7 +293,7 @@ def test_blob_dedup_round_trip_page_and_prompt_diff(tmp_path, store):
     )
     write_trace(trace, *calls, tool, retrieval)
     assert store.ingest_path(trace).diagnostics == 0
-    rows = [r for r in store.get_trial_spans(RUN, TRIAL) if r["span_type"] == "llm_call"]
+    rows = [r for r in store.get_trajectory_spans(TRAJ) if r["span_type"] == "llm_call"]
     prompt_ref = rows[0]["system_prompt_ref"]
     assert {r["system_prompt_ref"] for r in rows[:10]} == {prompt_ref}
     assert prompt_ref == "sha256:" + hashlib.sha256(prompt.encode()).hexdigest()
@@ -298,7 +319,7 @@ def test_blob_dedup_round_trip_page_and_prompt_diff(tmp_path, store):
         == "--- turn9\n+++ turn10\n@@ -1,2 +1,2 @@\n Guide\n-First line.\n+Revised line.\n"
     )
     assert not store.blobs.diff_text(prompt_ref, prompt_ref).changed
-    uri = format_span_uri(RUN, TRIAL, 0, "tool")
+    uri = format_span_uri(TRAJ, 0, "tool")
     stored = json.loads(store.get_span(uri)["payload_json"])
     assert stored["raw_result"] is None and stored["raw_arguments"] is None
     assert stored["raw_arguments_blob_ref"] == stored["raw_result_blob_ref"]
@@ -312,7 +333,7 @@ def test_blob_dedup_round_trip_page_and_prompt_diff(tmp_path, store):
     )
     assert store.rehydrate_span_payload(uri)["raw_result"] == raw_json
     assert store.rehydrate_span_payload(uri)["raw_arguments"] == {"x": text}
-    r = store.get_span(format_span_uri(RUN, TRIAL, 0, "retr"))
+    r = store.get_span(format_span_uri(TRAJ, 0, "retr"))
     assert r["payload_blob_ref"]
     restored = store.rehydrate_span_payload(r)
     assert restored["documents"][0]["text"] == restored["extension"] == text
@@ -330,30 +351,33 @@ def test_imported_blob_redaction_repairs_forward_and_later_references(tmp_path, 
     store.ingest_path(path)
     write_trace(
         path,
-        {"record_type": "blob", "sha256": sha, "content": text},
+        {"schema_version": "utp/2.0", "record_type": "blob", "sha256": sha, "content": text},
         span(payload={"system_prompt_ref": original_ref}, turn_idx=1),
     )
     store.ingest_path(path)
-    for row in store.get_trial_spans(RUN, TRIAL):
+    for row in store.get_trajectory_spans(TRAJ):
         assert row["system_prompt_ref"] != original_ref
         assert store.rehydrate_span_payload(row)["system_prompt"] == "Please use " + MASK
-    assert len(store.search_fts(RUN, "Please")) == 2
+    assert len(store.search_fts("Please", trajectory_id=TRAJ)) == 2
     assert not store.blobs.exists(original_ref)
     assert not any("abcdefgh123456" in x for x in store.db.iterdump())
 
 
-def test_partial_outcomes_rollups_and_fts_follow_replaced_span(tmp_path, store):
+def test_partial_outcomes_rollups_fts_and_cascading_delete(tmp_path, store):
     path = tmp_path / "incremental.jsonl"
     write_trace(
         path,
         span(payload={"model": "oldneedle", "input_tokens": 8, "output_tokens": 0}),
         span(payload={"input_tokens": 2}, span_id="second"),
         span(payload={"input_tokens": None}, turn_idx=1),
-        span(trial_id="infra", payload={"response_received": False, "raw_error": "disconnect"}),
+        span(
+            trajectory_id="infra",
+            payload={"response_received": False, "raw_error": "disconnect"},
+        ),
     )
     for _ in range(2):
-        assert store.ingest_path(path).partial_trials == 2
-    t = store.get_trial(RUN, TRIAL)
+        assert store.ingest_path(path).partial_trajectories == 2
+    t = store.get_trajectory(TRAJ)
     assert (t["span_count"], t["turn_count"], t["llm_call_count"], t["outcome"], t["partial"]) == (
         3,
         2,
@@ -368,20 +392,20 @@ def test_partial_outcomes_rollups_and_fts_follow_replaced_span(tmp_path, store):
         t["has_missing_tokens"],
         t["total_cost_usd"],
     ) == (10, 0, 10, 1, None)
-    infra = store.get_trial(RUN, "infra")
+    infra = store.get_trajectory("infra")
     assert (infra["outcome"], infra["partial"], infra["total_input_tokens"]) == ("ERROR", 1, None)
-    assert len(store.search_fts(RUN, "oldneedle")) == 1
+    assert len(store.search_fts("oldneedle")) == 1
     write_trace(
         path,
         span("tool_call", {"tool_name": "newneedle", "is_error": True, "error_type": "badformat"}),
-        record("trial_end", outcome="FAIL", duration_ms=5),
+        record("trajectory_end", outcome="FAIL", duration_ms=5),
     )
     store.ingest_path(path)
-    assert not store.search_fts(RUN, "oldneedle")
-    hits = store.search_fts(RUN, "newneedle AND badformat")
-    assert [r["uri"] for r in hits] == [format_span_uri(RUN, TRIAL, 0, "s1")]
+    assert not store.search_fts("oldneedle")
+    hits = store.search_fts("newneedle AND badformat")
+    assert [r["uri"] for r in hits] == [format_span_uri(TRAJ, 0, "s1")]
     assert store.db.execute("SELECT count(*) FROM spans_fts").fetchone()[0] == 4
-    t = store.get_trial(RUN, TRIAL)
+    t = store.get_trajectory(TRAJ)
     assert (
         t["partial"],
         t["outcome"],
@@ -391,11 +415,20 @@ def test_partial_outcomes_rollups_and_fts_follow_replaced_span(tmp_path, store):
         t["total_output_tokens"],
     ) == (0, "FAIL", 2, 1, 2, None)
 
+    # Deleting a trajectory cascades to spans, grades, annotations, calibrations, and clears FTS.
+    uri = format_span_uri(TRAJ, 0, "s1")
+    store.add_annotation(TRAJ, span_uri=uri, note="remove me", tags=["cleanup"])
+    assert store.delete_trajectory(TRAJ) is True
+    assert store.delete_trajectory(TRAJ) is False
+    assert store.get_trajectory(TRAJ) is None
+    assert not store.get_trajectory_spans(TRAJ)
+    assert not store.list_annotations(TRAJ)
+    assert not store.search_fts("newneedle")
+    assert store.db.execute("SELECT count(*) FROM spans_fts").fetchone()[0] == 1
+
 
 def test_grades_calibrations_and_annotations_share_evidence_anchors(tmp_path, store):
-    uri = format_span_uri(RUN, TRIAL, 0, "s1")
-    override = "offline"
-    anchor = format_span_uri(override, TRIAL, 0, "s1")
+    uri = format_span_uri(TRAJ, 0, "s1")
     grade = record(
         "grade",
         grade_id="g",
@@ -405,30 +438,28 @@ def test_grades_calibrations_and_annotations_share_evidence_anchors(tmp_path, st
         evidence_span_uris=[uri],
         judge_accounting={"input_tokens": 99, "cost_usd": 0.25},
     )
-    store.ingest_path(
-        write_trace(tmp_path / "grades.jsonl", grade, span()), run_id_override=override
-    )
-    (saved,) = store.list_grades(override, TRIAL)
-    assert json.loads(saved["evidence_span_uris_json"]) == [anchor]
-    assert json.loads(saved["dimensions_json"])[0]["evidence_span_uris"] == [anchor]
+    store.ingest_path(write_trace(tmp_path / "grades.jsonl", grade, span()))
+    (saved,) = store.list_grades(TRAJ)
+    assert json.loads(saved["evidence_span_uris_json"]) == [uri]
+    assert json.loads(saved["dimensions_json"])[0]["evidence_span_uris"] == [uri]
     assert saved["judge_input_tokens"] == 99 and saved["judge_cost_usd"] == 0.25
-    assert store.get_trial(override, TRIAL)["total_input_tokens"] is None
-    store.add_grade(GradeRecord.model_validate({**grade, "run_id": override, "grade_id": "second"}))
-    assert len(store.list_grades(override)) == 2
+    assert store.get_trajectory(TRAJ)["total_input_tokens"] is None
+    store.add_grade(GradeRecord.model_validate({**grade, "grade_id": "second"}))
+    assert len(store.list_grades(TRAJ)) == 2
     cid = store.add_calibration(
         "g",
         dimension_name="accuracy",
         original_score=0,
         calibrated_score=1,
         rationale="verified",
-        evidence_span_uris=[anchor],
+        evidence_span_uris=[uri],
     )
-    assert store.list_calibrations(override, TRIAL)[0]["calibration_id"] == cid
-    aid = store.add_annotation(override, TRIAL, span_uri=anchor, tags=["review"])
+    assert store.list_calibrations(TRAJ)[0]["calibration_id"] == cid
+    aid = store.add_annotation(TRAJ, span_uri=uri, tags=["review"])
     assert store.update_annotation(aid, tags=["verified"], note="checked", status="resolved")
-    (note,) = store.list_annotations(override, TRIAL)
-    assert note["span_uri"] == anchor and json.loads(note["tags_json"]) == ["verified"]
-    assert store.delete_annotation(aid) and not store.list_annotations(override)
+    (note,) = store.list_annotations(TRAJ)
+    assert note["span_uri"] == uri and json.loads(note["tags_json"]) == ["verified"]
+    assert store.delete_annotation(aid) and not store.list_annotations(TRAJ)
 
 
 def test_cli_ingest_text_json_recursive_discovery_and_privacy(tmp_path):
@@ -437,55 +468,57 @@ def test_cli_ingest_text_json_recursive_discovery_and_privacy(tmp_path):
     child.mkdir(parents=True)
     write_trace(
         trace_dir / "1.jsonl",
-        {"record_type": "run_meta", "run_id": RUN, "sut_name": "bot"},
-        record("trial_start", task_id="task", input_payload={"password": "sensitive"}),
+        record(
+            "trajectory_start",
+            title="Privacy test",
+            sut_name="bot",
+            task_id="task",
+            input_payload={"password": "sensitive"},
+        ),
     )
     write_trace(
         child / "2.jsonl",
         span(payload={"system_prompt": "private-42 sk-ant-abcdefghijk"}),
-        record("trial_end", outcome="PASS", final_output="Bearer abcdef"),
+        record("trajectory_end", outcome="PASS", final_output="Bearer abcdef"),
     )
     store_dir = tmp_path / "ledger"
     env = {**os.environ, "AGENTEVAL_STORE_DIR": str(store_dir)}
-    cli = [
+    cli_cmd = [
         str(Path(sys.executable).with_name("agenteval")),
         "ingest",
         str(trace_dir),
-        "--run-id",
-        "alias",
         "--redact-pattern",
         r"private-\d+",
     ]
-    result = subprocess.run(cli, capture_output=True, text=True, env=env, check=True)
+    result = subprocess.run(cli_cmd, capture_output=True, text=True, env=env, check=True)
     assert "files=2" in result.stdout and "spans=1" in result.stdout
-    result = subprocess.run([*cli, "--json"], capture_output=True, text=True, env=env, check=True)
+    result = subprocess.run([*cli_cmd, "--json"], capture_output=True, text=True, env=env, check=True)
     assert json.loads(result.stdout) == {
         "files": 2,
-        "records": 4,
+        "records": 3,
         "spans": 1,
-        "trials": 1,
-        "partial_trials": 0,
+        "trajectories": 1,
+        "partial_trajectories": 0,
         "diagnostics": 0,
     }
     with AgentEvalStore(store_dir) as ledger:
-        assert ledger.get_run("alias")["sut_name"] == "bot"
-        assert json.loads(ledger.get_trial("alias", TRIAL)["input_payload_json"]) == {
-            "password": MASK
-        }
-        (row,) = ledger.get_trial_spans("alias", TRIAL)
+        traj = ledger.get_trajectory(TRAJ)
+        assert traj["sut_name"] == "bot" and traj["title"] == "Privacy test"
+        assert json.loads(traj["input_payload_json"]) == {"password": MASK}
+        (row,) = ledger.get_trajectory_spans(TRAJ)
         assert ledger.rehydrate_span_payload(row)["system_prompt"] == f"{MASK} {MASK}"
-        assert not ledger.search_fts("alias", "private")
-        assert json.loads(ledger.get_trial("alias", TRIAL)["final_output_json"]) == MASK
+        assert not ledger.search_fts("private")
+        assert json.loads(traj["final_output_json"]) == MASK
     raw_dir = tmp_path / "custom-only"
     subprocess.run(
-        [*cli, "--store-dir", str(raw_dir), "--no-default-redaction", "--max-record-bytes", "512"],
+        [*cli_cmd, "--store-dir", str(raw_dir), "--no-default-redaction", "--max-record-bytes", "512"],
         capture_output=True,
         text=True,
         env=env,
         check=True,
     )
     with AgentEvalStore(raw_dir) as ledger:
-        (row,) = ledger.get_trial_spans("alias", TRIAL)
+        (row,) = ledger.get_trajectory_spans(TRAJ)
         assert ledger.rehydrate_span_payload(row)["system_prompt"] == f"{MASK} sk-ant-abcdefghijk"
 
 
@@ -493,13 +526,13 @@ def test_indexed_rollups_at_50000_spans(tmp_path, store, capsys):
     path = tmp_path / "scale.jsonl"
     with path.open("w") as f:
         for i in range(500):
-            trial = f"t{i:03}"
+            tid = f"t{i:03}"
             for j in range(100):
                 model = "needle" if i == j == 42 else "default"
                 f.write(
                     json.dumps(
                         span(
-                            trial_id=trial,
+                            trajectory_id=tid,
                             turn_idx=j,
                             duration_ms=4,
                             payload={"model": model, "input_tokens": 2, "output_tokens": 1},
@@ -510,8 +543,8 @@ def test_indexed_rollups_at_50000_spans(tmp_path, store, capsys):
             f.write(
                 json.dumps(
                     record(
-                        "trial_end",
-                        trial_id=trial,
+                        "trajectory_end",
+                        trajectory_id=tid,
                         duration_ms=400,
                         outcome="FAIL" if i % 10 == 0 else "PASS",
                     )
@@ -519,37 +552,35 @@ def test_indexed_rollups_at_50000_spans(tmp_path, store, capsys):
                 + "\n"
             )
     report = store.ingest_path(path)
-    assert report.spans == 50_000 and report.diagnostics == report.partial_trials == 0
-    assert [r["uri"] for r in store.search_fts(RUN, "needle")] == [
-        format_span_uri(RUN, "t042", 42, "s1")
-    ]
+    assert report.spans == 50_000 and report.diagnostics == report.partial_trajectories == 0
+    assert [r["uri"] for r in store.search_fts("needle")] == [format_span_uri("t042", 42, "s1")]
     started = perf_counter()
-    failures = store.list_trials(RUN, outcome="FAIL", partial=False)
-    run_ms = (perf_counter() - started) * 1000
+    failures = store.list_trajectories(outcome="FAIL", partial=False)
+    list_ms = (perf_counter() - started) * 1000
     started = perf_counter()
-    trial = store.get_trial(RUN, "t042")
-    trial_ms = (perf_counter() - started) * 1000
+    traj = store.get_trajectory("t042")
+    traj_ms = (perf_counter() - started) * 1000
     assert len(failures) == 50 and sum(r["span_count"] for r in failures) == 5000
     assert (
-        trial["span_count"],
-        trial["turn_count"],
-        trial["total_input_tokens"],
-        trial["total_output_tokens"],
-        trial["has_missing_duration"],
+        traj["span_count"],
+        traj["turn_count"],
+        traj["total_input_tokens"],
+        traj["total_output_tokens"],
+        traj["has_missing_duration"],
     ) == (100, 100, 200, 100, 0)
     with capsys.disabled():
         print(
-            f"\n50,000 spans: indexed run rollups {run_ms:.3f} ms, trial rollup {trial_ms:.3f} ms"
+            f"\n50,000 spans: indexed list {list_ms:.3f} ms, single trajectory {traj_ms:.3f} ms"
         )
-    assert max(run_ms, trial_ms) < 100
+    assert max(list_ms, traj_ms) < 100
 
 
 def test_wal_reader_opens_during_write_and_sees_only_committed_rollups(tmp_path, store):
     store.ingest_path(write_trace(tmp_path / "committed.jsonl", span(payload={"input_tokens": 5})))
     store.db.execute("BEGIN IMMEDIATE")
     try:
-        store.db.execute("UPDATE trials SET total_input_tokens=99")
+        store.db.execute("UPDATE trajectories SET total_input_tokens=99")
         with AgentEvalStore(store.store_dir) as reader:
-            assert reader.get_trial(RUN, TRIAL)["total_input_tokens"] == 5
+            assert reader.get_trajectory(TRAJ)["total_input_tokens"] == 5
     finally:
         store.db.rollback()

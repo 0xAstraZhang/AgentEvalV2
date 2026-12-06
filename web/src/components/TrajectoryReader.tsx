@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   ArrowLeft,
+  ArrowLeftRight,
   Clock3,
   Cpu,
   Download,
@@ -45,21 +46,21 @@ import {
 } from './trajectoryModel'
 
 interface Props {
-  run: string
-  trial: string
+  trajectoryId: string
   initialUri: string | null
-  backView: 'dashboard' | 'diff'
+  backView: 'list' | 'compare'
   back: () => void
   onSelect: (uri: string | null) => void
+  onCompare: (trajectoryId: string) => void
   onMutation: () => void
 }
 
 export default function TrajectoryReader(props: Props) {
   const { m } = useI18n()
-  const { run, trial } = props
-  const result = useLoad(JSON.stringify([run, trial]), signal => api.waterfall(run, trial, signal))
+  const { trajectoryId } = props
+  const result = useLoad(trajectoryId, signal => api.waterfall(trajectoryId, signal))
   const backText =
-    props.backView === 'diff' ? m.reader.backToComparison : m.reader.backToDashboard
+    props.backView === 'compare' ? m.reader.backToComparison : m.reader.backToList
   return (
     <>
       {result.data ? (
@@ -79,7 +80,7 @@ export default function TrajectoryReader(props: Props) {
   )
 }
 
-function selectionFromSpan(
+export function selectionFromSpan(
   span: Span,
   spanMetaByUri: Map<string, { userTurnNumber: number; stepIndex: number }>,
 ): InspectorSelection {
@@ -93,7 +94,7 @@ function selectionFromSpan(
   }
 }
 
-function selectionFromItem(
+export function selectionFromItem(
   item: TrajectoryItem,
   spanMetaByUri: Map<string, { userTurnNumber: number; stepIndex: number }>,
 ): InspectorSelection | null {
@@ -122,17 +123,17 @@ function selectionFromItem(
 }
 
 function Reader({
-  run,
-  trial,
+  trajectoryId,
   initialUri,
   data,
   back,
   backView,
   onSelect,
+  onCompare,
   onMutation,
 }: Props & { data: Waterfall }) {
   const { m } = useI18n()
-  const backText = backView === 'diff' ? m.reader.backToComparison : m.reader.backToDashboard
+  const backText = backView === 'compare' ? m.reader.backToComparison : m.reader.backToList
   const [grades, setGrades] = useState(data.grades)
   const [notes, setNotes] = useState(data.annotations)
   const [draft, setDraft] = useState<NoteDraft | null>(null)
@@ -147,9 +148,10 @@ function Reader({
   const [requested, setRequested] = useState<Jump | null>(null)
 
   const sourceFormat =
-    typeof data.trial.metadata?.source_format === 'string'
-      ? data.trial.metadata.source_format
-      : null
+    data.trajectory.source_format ??
+    (typeof data.trajectory.metadata?.source_format === 'string'
+      ? data.trajectory.metadata.source_format
+      : null)
 
   const match = spans.find(s => s.uri === initialUri)
   const fallbackSpan = match ?? spans.find(hasError) ?? spans[0] ?? null
@@ -159,8 +161,6 @@ function Reader({
   )
   const jump = requested?.uris[0] === initialUri ? requested : routeJump
 
-  // Resolve the active inspector selection: explicit manual selection takes precedence,
-  // falling back to URL-selected span or default span when inspector is open.
   const activeSelection: InspectorSelection | null = useMemo(() => {
     if (!inspectorOpen) return null
     if (manualSelection) return manualSelection
@@ -245,9 +245,10 @@ function Reader({
     onMutation()
   }
 
-  const t = data.trial
+  const t = data.trajectory
   const q = t.triage
-  const trialUri = `eval://${run}/${trial}`
+  const trajectoryUri = `eval://${trajectoryId}`
+  const displayTitle = t.title || t.task_id || trajectoryId
   const hasTriage =
     Boolean(q.slowest_llm) ||
     Boolean(q.slowest_tool) ||
@@ -275,25 +276,31 @@ function Reader({
           <ArrowLeft size={15} />
           {backText}
         </button>
-        <button type="button" className="compact" onClick={() => setExporting(true)}>
-          <Download size={14} />
-          {m.reader.exportBadcase}
-        </button>
+        <div className="form-actions">
+          <button type="button" className="compact" onClick={() => onCompare(trajectoryId)}>
+            <ArrowLeftRight size={14} />
+            {m.reader.compareWithAnother}
+          </button>
+          <button type="button" className="compact" onClick={() => setExporting(true)}>
+            <Download size={14} />
+            {m.reader.exportBadcase}
+          </button>
+        </div>
       </div>
 
       <div className="page-header">
         <div className="page-title-group">
           <div className="page-title-row">
-            <h1>{trial}</h1>
+            <h1>{displayTitle}</h1>
             <OutcomeBadge value={t.outcome} />
             {t.partial && <span className="partial-flag">{m.common.partial}</span>}
           </div>
-          {t.task_id && t.task_id !== trial && (
-            <p className="reader-task-subtitle">{t.task_id}</p>
+          {displayTitle !== trajectoryId && (
+            <p className="reader-task-subtitle mono">{trajectoryId}</p>
           )}
           <div className="meta-line">
-            <code className="mono">{trialUri}</code>
-            <CopyButton value={trialUri} label={m.common.copyUri} />
+            <code className="mono">{trajectoryUri}</code>
+            <CopyButton value={trajectoryUri} label={m.common.copyUri} />
           </div>
         </div>
       </div>
@@ -513,13 +520,13 @@ function Reader({
 
       <div className="review-workspace">
         <JudgePanel
-          run={run}
+          trajectoryId={trajectoryId}
           grades={grades}
           jump={uris => select(uris, true)}
           onSave={saveGrade}
         />
         <AnnotationPanel
-          run={run}
+          trajectoryId={trajectoryId}
           active={activeSpanUri}
           notes={notes}
           edit={setDraft}
@@ -533,8 +540,7 @@ function Reader({
 
       {draft && (
         <NoteEditorModal
-          run={run}
-          trial={trial}
+          trajectoryId={trajectoryId}
           draft={draft}
           close={() => setDraft(null)}
           save={note => {
@@ -545,7 +551,7 @@ function Reader({
       )}
 
       {exporting && (
-        <BadcaseExportModal run={run} trials={[trial]} close={() => setExporting(false)} />
+        <BadcaseExportModal trajectoryIds={[trajectoryId]} close={() => setExporting(false)} />
       )}
     </>
   )

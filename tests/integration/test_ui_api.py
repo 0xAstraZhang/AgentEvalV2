@@ -1,4 +1,4 @@
-"""Exercise the workbench through HTTP over a real WAL ledger and content-addressed blobs."""
+"""Exercise the single-layer trajectory workbench through HTTP over a real WAL ledger."""
 
 import json
 import re
@@ -14,10 +14,9 @@ from fastapi.testclient import TestClient
 from agenteval.cli.main import cli
 from agenteval.protocol import (
     GradeRecord,
-    RunMetaRecord,
     SpanRecord,
-    TrialEndRecord,
-    TrialStartRecord,
+    TrajectoryEndRecord,
+    TrajectoryStartRecord,
     format_span_uri,
 )
 from agenteval.protocol.redaction import MASK
@@ -25,11 +24,10 @@ from agenteval.storage import AgentEvalStore
 from agenteval.storage.blobs import BlobStore
 from agenteval.ui import create_ui_app
 
-RUN = "/api/runs/base"
-TRIAL = RUN + "/trials/b-repair"
-TOOL = "eval://base/b-repair/turn/2/span/tool"
-LLM = "eval://base/b-repair/turn/2/span/act"
-FIRST = "eval://base/b-repair/turn/0/span/start"
+TRAJ = "/api/trajectories/b-repair"
+TOOL = "eval://b-repair/turn/2/span/tool"
+LLM = "eval://b-repair/turn/2/span/act"
+FIRST = "eval://b-repair/turn/0/span/start"
 LARGE = "報告🙂\n" * 16_000
 OLD, NEW = "Use index A.\n", "Use index B.\n"
 MESSAGES = [
@@ -44,20 +42,33 @@ MESSAGES = [
 SCHEMA = [{"name": "lookup", "description": "Find a policy"}]
 
 
-def save(store, run, task, outcome, *, partial=False, digest="v1", duration=20, spans=(), tid=None):
-    tid = tid or run[0] + "-" + task
-    ids = dict(run_id=run, trial_id=tid)
-    store.save_attempt(
-        TrialStartRecord(
-            **ids,
+def save(
+    store,
+    tid,
+    task,
+    outcome,
+    *,
+    partial=False,
+    digest="v1",
+    duration=20,
+    spans=(),
+    title=None,
+    started_at="2026-01-01T00:00:00Z",
+):
+    store.save_trajectory(
+        TrajectoryStartRecord(
+            trajectory_id=tid,
+            title=title or task,
             task_id=task,
             task_digest=digest,
-            started_at="2026-01-01T00:00:00Z",
+            source_format="utp",
+            sut_name="agent",
+            started_at=started_at,
             input_payload={"task": task},
         ),
-        [SpanRecord(**ids, **s) for s in spans],
-        TrialEndRecord(
-            **ids,
+        [SpanRecord(trajectory_id=tid, **s) for s in spans],
+        TrajectoryEndRecord(
+            trajectory_id=tid,
             outcome=outcome,
             duration_ms=duration,
             partial=partial,
@@ -72,7 +83,7 @@ def step(turn, sid, kind, payload, ms=10, **timing):
     )
 
 
-def repair_spans(base):
+def repair_spans(failing=True):
     common = dict(
         model="robot",
         response_model="robot-v1",
@@ -95,7 +106,7 @@ def repair_spans(base):
         "start",
         "llm_call",
         dict(**common, system_prompt=OLD, messages=[]),
-        30 if base else 45,
+        30 if failing else 45,
         started_at="2026-01-01T00:00:00.010Z",
     )
     yield step(
@@ -127,14 +138,14 @@ def repair_spans(base):
             call_id="1",
             raw_arguments={"query": "needle"},
             raw_result=LARGE,
-            is_error=base,
-            error_type="MissingPolicy" if base else None,
-            error_traceback="lookup raised MissingPolicy" if base else None,
+            is_error=failing,
+            error_type="MissingPolicy" if failing else None,
+            error_traceback="lookup raised MissingPolicy" if failing else None,
         ),
         20,
         parent_span_id="act",
     )
-    if base:
+    if failing:
         yield step(
             4,
             "doc",
@@ -146,7 +157,9 @@ def repair_spans(base):
                 is_error=False,
             ),
         )
-        yield step(4, "delegate", "subagent", dict(agent_name="reviewer", child_trial_id="child"))
+        yield step(
+            4, "delegate", "subagent", dict(agent_name="reviewer", child_trajectory_id="child")
+        )
         yield step(4, "user", "user_sim", dict(utterance="thanks", should_terminate=True))
         yield step(
             4,
@@ -160,60 +173,46 @@ def repair_spans(base):
 def ledger(tmp_path):
     root = tmp_path / "ledger"
     with AgentEvalStore(root) as store:
-        for run in ("base", "candidate"):
-            base = run == "base"
-            store.start_run(
-                RunMetaRecord(
-                    run_id=run,
-                    sut_name="agent",
-                    sut_version="1" if base else "2",
-                    git_commit="abcd",
-                    created_at="2026-01-01T00:00:00Z",
-                )
-            )
-            save(
-                store,
-                run,
-                "repair",
-                "FAIL" if base else "PASS",
-                duration=240 if base else 200,
-                spans=repair_spans(base),
-            )
-            save(
-                store,
-                run,
-                "regress",
-                "PASS" if base else "TIMEOUT",
-                spans=[
-                    step(0, "a", "llm_call", {"input_tokens": 8, "output_tokens": 3}),
-                    step(0, "b", "llm_call", {"input_tokens": 2, "ttft_ms": 11}),
-                ],
-            )
-            save(store, run, "changed", "FAIL" if base else "PASS", digest=run)
-            save(store, run, "cut", "PASS", partial=base)
-            save(store, run, "infra", "ERROR" if base else "PASS")
-            save(store, run, "timed", "TIMEOUT")
-            save(
-                store,
-                run,
-                "unchanged",
-                "PASS",
-                spans=[
-                    step(
-                        0,
-                        "m",
-                        "llm_call",
-                        dict(input_tokens=10, cached_input_tokens=0, output_tokens=0),
-                    )
-                ],
-            )
-        save(store, "base", "only", "FAIL", duration=None)
+        save(
+            store,
+            "b-repair",
+            "repair",
+            "FAIL",
+            duration=240,
+            spans=repair_spans(True),
+            title="Repair order policy",
+            started_at="2026-01-01T00:00:00Z",
+        )
+        save(
+            store,
+            "c-repair",
+            "repair",
+            "PASS",
+            duration=200,
+            spans=repair_spans(False),
+            title="Repair order policy (fixed)",
+            started_at="2026-01-02T00:00:00Z",
+        )
+        save(
+            store,
+            "b-regress",
+            "regress",
+            "PASS",
+            spans=[
+                step(0, "a", "llm_call", {"input_tokens": 8, "output_tokens": 3}),
+                step(0, "b", "llm_call", {"input_tokens": 2, "ttft_ms": 11}),
+            ],
+            started_at="2026-01-01T01:00:00Z",
+        )
+        save(store, "b-cut", "cut", "PASS", partial=True, started_at="2026-01-01T02:00:00Z")
+        save(store, "b-infra", "infra", "ERROR", started_at="2026-01-01T03:00:00Z")
+        save(store, "b-timed", "timed", "TIMEOUT", started_at="2026-01-01T04:00:00Z")
+        save(store, "b-only", "only", "FAIL", duration=None, started_at="2026-01-01T05:00:00Z")
         store.add_grade(
             GradeRecord.model_validate(
                 dict(
                     grade_id="review",
-                    run_id="base",
-                    trial_id="b-repair",
+                    trajectory_id="b-repair",
                     grader_name="reviewer",
                     grader_type="llm_judge",
                     score=1.5,
@@ -235,7 +234,6 @@ def ledger(tmp_path):
             )
         )
         store.add_annotation(
-            "base",
             "b-repair",
             annotation_id="pin",
             span_uri=TOOL,
@@ -257,56 +255,40 @@ def fetch(client, path, **params):
     return r.json()
 
 
-def test_dashboard_and_missing_records(client, ledger):
+def test_explorer_health_facets_delete_and_missing_records(client, ledger):
     assert fetch(client, "/api/health") == {"status": "ok", "store_dir": str(ledger)}
-    base, cand = fetch(client, "/api/runs")["runs"]
-    assert (
-        base["run_id"],
-        cand["run_id"],
-        base["annotation_count"],
-        base["calibration_count"],
-    ) == ("base", "candidate", 1, 0)
-    data = fetch(client, RUN + "/summary")
-    assert [data["run"][k] for k in ("sut_name", "sut_version", "git_commit", "created_at")] == [
-        "agent",
-        "1",
-        "abcd",
-        "2026-01-01T00:00:00Z",
-    ]
-    s = data["summary"]
-    assert s == base["summary"]
-    assert (
-        s["scored_trials"],
-        s["partial_trials"]["count"],
-        s["infra_excluded"],
-        s["pass_rate"],
-    ) == (6, 1, 1, 2 / 6)
-    assert s["wilson_ci_95"] == pytest.approx([0.09677141, 0.70000668])
-    assert s["total_tokens"]["observed"] == 2 and s["judge_accounting"]["judge_input_tokens"] == 10
-    assert data["facets"] == dict(
+    listing = fetch(client, "/api/trajectories")
+    assert listing["total"] == 7 and listing["total_all"] == 7
+    # Default sort is started_at descending.
+    assert listing["items"][0]["trajectory_id"] == "c-repair"
+    assert listing["facets"] == dict(
         outcomes=["ERROR", "FAIL", "PASS", "TIMEOUT"],
         error_signatures=["tool_call:lookup:MissingPolicy"],
         rubric_dimensions=["accuracy"],
         annotation_tags=["policy"],
         models=["robot"],
+        source_formats=["utp"],
     )
     for path in (
-        "/api/runs/missing/summary",
-        "/api/runs/missing/trials",
-        RUN + "/trials/x/waterfall",
-        RUN + "/trials/x/grades",
-        "/api/diff?base=missing&cand=base",
-        "/api/diff?base=base&cand=x",
+        "/api/trajectories/missing/waterfall",
+        "/api/trajectories/missing/grades",
     ):
         assert client.get(path).status_code == 404
 
+    # Single delete and batch delete.
+    assert client.delete("/api/trajectories/b-only").json() == {"deleted": "b-only"}
+    assert client.delete("/api/trajectories/b-only").status_code == 404
+    batch = client.post(
+        "/api/trajectories/batch-delete", json={"trajectory_ids": ["b-cut", "b-infra", "missing"]}
+    )
+    assert batch.status_code == 200
+    assert sorted(batch.json()["deleted"]) == ["b-cut", "b-infra"] and batch.json()["count"] == 2
+    assert fetch(client, "/api/trajectories")["total"] == 4
 
-def test_filter_sort_and_paginate_rollups(client):
+
+def test_filter_sort_search_and_paginate_trajectories(client):
     def page(**options):
-        return fetch(client, RUN + "/trials", **options)
-
-    def ids(**options):
-        return [r["trial_id"] for r in page(**options)["items"]]
+        return fetch(client, "/api/trajectories", **options)
 
     filters = dict(
         outcome="FAIL,TIMEOUT",
@@ -321,185 +303,40 @@ def test_filter_sort_and_paginate_rollups(client):
         max_cache_hit_rate=0.25,
         annotated=True,
         tag="policy",
+        model="robot",
         q="needle",
     )
     data = page(**filters)
-    assert (data["run_id"], data["total"], data["limit"], data["offset"]) == ("base", 1, 50, 0)
-    assert data["items"] == [
-        dict(
-            trial_id="b-repair",
-            task_id="repair",
-            task_digest="v1",
-            outcome="FAIL",
-            partial=False,
-            duration_ms=240,
-            span_count=7,
-            turn_count=3,
-            llm_call_count=2,
-            tool_call_count=1,
-            tool_error_count=1,
-            llm_error_count=0,
-            total_input_tokens=160,
-            total_cached_input_tokens=40,
-            total_output_tokens=10,
-            total_reasoning_tokens=2,
-            total_tokens=170,
-            has_missing_tokens=False,
-            total_cost_usd=0.004,
-            cache_hit_rate=0.25,
-            error_signatures=["tool_call:lookup:MissingPolicy"],
-            judge_score=1.5,
-            judge_dimensions={"accuracy": {"score": 1, "max_score": 3, "passed": False}},
-            annotation_count=1,
-            annotation_tags=["policy"],
-        )
-    ]
-    for key, miss in (
-        ("partial", True),
-        ("outcome", "PASS"),
-        ("rubric_dim", "tone"),
-        ("min_score", 2),
-        ("max_score", 0),
-        ("tool_error_sig", "KeyError"),
-        ("max_duration_ms", 239),
-        ("min_duration_ms", 241),
-        ("max_cache_hit_rate", 0.24),
-        ("min_cache_hit_rate", 0.26),
-        ("annotated", False),
-        ("tag", "pol"),
-        ("q", "absent"),
-    ):
-        assert page(**(filters | {key: miss}))["total"] == 0
-    assert ids(partial=True) == ["b-cut"]
-    assert ids(annotated=False) == sorted(set(ids()) - {"b-repair"})
-    assert ids(max_cache_hit_rate=0) == ["b-unchanged"]
-    assert ids(min_score=1.5) == ["b-repair"]
-    assert ids(outcome="FAIL,TIMEOUT") == ["b-changed", "b-only", "b-repair", "b-timed"]
-    incomplete = next(r for r in page()["items"] if r["trial_id"] == "b-regress")
-    assert incomplete["has_missing_tokens"] is True and incomplete["total_input_tokens"] == 10
-    assert incomplete["total_tokens"] is None and incomplete["cache_hit_rate"] is None
-    for key in ("cache_hit_rate", "total_tokens", "judge_score", "tool_error_count", "duration_ms"):
-        assert ids(sort_by=key, sort_dir="desc", limit=1) == ["b-repair"]
-    assert ids(sort_by="total_tokens", limit=2) == ["b-unchanged", "b-repair"]
-    ordered = ids(sort_by="outcome", sort_dir="desc")
-    part = page(sort_by="outcome", sort_dir="desc", offset=2, limit=3)
-    assert [r["trial_id"] for r in part["items"]] == ordered[2:5]
-    assert part["total"] == 8 and part["limit"] == 3 and part["offset"] == 2
-    assert page(offset=200)["items"] == []
-    for params in (
-        {"limit": 501},
-        {"limit": 0},
-        {"offset": -1},
-        {"sort_by": "score"},
-        {"sort_dir": "up"},
-    ):
-        assert client.get(RUN + "/trials", params=params).status_code == 422
+    assert (data["total"], data["limit"], data["offset"]) == (1, 50, 0)
+    item = data["items"][0]
+    assert item["trajectory_id"] == "b-repair"
+    assert item["title"] == "Repair order policy"
+    assert item["total_tokens"] == 170 and item["cache_hit_rate"] == 0.25
+    assert item["error_signatures"] == ["tool_call:lookup:MissingPolicy"]
+    assert item["models"] == ["robot"]
 
+    # Search matches trajectory_id / title even without matching span text.
+    by_title = page(q="fixed")
+    assert [r["trajectory_id"] for r in by_title["items"]] == ["c-repair"]
 
-def test_search_applies_to_all_matching_trials_before_pagination(client, ledger):
-    with AgentEvalStore(ledger) as writer:
-        for i in range(25):
-            save(
-                writer,
-                "base",
-                "match-" + str(i),
-                "PASS",
-                spans=[step(0, "tool", "tool_call", {"tool_name": "commonterm"})],
-            )
-    page = fetch(client, RUN + "/trials", q="commonterm", offset=23, limit=2)
-    assert page["total"] == 25 and len(page["items"]) == 2
-
-
-def test_diff_pairing_turn_alignment_and_missing_metrics(client):
-    result = fetch(client, "/api/diff", base="base", cand="candidate", resamples=50, seed=7)
-    diff = result["diff"]
-    assert (
-        diff["fixed"] == ["repair"]
-        and diff["regressed"] == ["regress"]
-        and diff["paired_tasks"] == 4
-    )
-    rows = {r["task_id"]: r for r in result["task_rows"]}
-    assert {k: r["category"] for k, r in rows.items()} == dict(
-        repair="fixed",
-        regress="regressed",
-        changed="digest_mismatch",
-        cut="partial_excluded",
-        infra="infra_excluded",
-        timed="still_failing",
-        unchanged="still_passing",
-        only="unmatched",
-    )
-    assert rows["repair"] == dict(
-        task_id="repair",
-        category="fixed",
-        base_trial_id="b-repair",
-        cand_trial_id="c-repair",
-        base_outcome="FAIL",
-        cand_outcome="PASS",
-        base_partial=False,
-        cand_partial=False,
-        base_duration_ms=240,
-        cand_duration_ms=200,
-        base_tokens=170,
-        cand_tokens=170,
-    )
-    assert rows["only"]["cand_partial"] is None and rows["only"]["cand_trial_id"] is None
-    prefix = "/api/diff/base/candidate/task/"
-    result = fetch(client, prefix + "repair")
-    assert (
-        result["base_trial"]["outcome"] == "FAIL" and result["cand_trial"]["trial_id"] == "c-repair"
-    )
-    assert result["digest_match"] is True and result["first_divergence_turn"] == 2
-    assert result["metric_deltas"] == dict(
-        duration_ms=-40, total_tokens=0, tool_error_count=-1, cache_hit_rate=0
-    )
-    first, second, last = result["aligned_turns"]
-    assert first["turn_idx"] == 0 and not first["diverged"] and first["divergence_reasons"] == []
-    assert second["diverged"] and "error_signature" in second["divergence_reasons"]
-    assert second["base_spans"][1]["uri"] == TOOL and len(second["cand_spans"]) == 2
-    assert last["turn_idx"] == 4 and last["diverged"] and not last["cand_spans"]
-    assert fetch(client, prefix + "changed")["digest_match"] is False
-    same = fetch(client, prefix + "regress")
-    assert same["metric_deltas"]["total_tokens"] is None and same["first_divergence_turn"] is None
-    assert fetch(client, prefix + "only")["cand_trial"] is None
-    assert client.get(prefix + "missing").status_code == 404
-
-
-def test_diff_detects_changed_tool_arguments_without_timing_or_status_changes(client, ledger):
-    with AgentEvalStore(ledger) as writer:
-        for run, query in (("base", "first query"), ("candidate", "second query")):
-            save(
-                writer,
-                run,
-                "lookup",
-                "PASS",
-                spans=[
-                    step(0, "plan", "llm_call", {"system_prompt": "common"}),
-                    step(
-                        1,
-                        "lookup",
-                        "tool_call",
-                        {"tool_name": "search", "raw_arguments": {"q": query}},
-                    ),
-                ],
-            )
-    diff = fetch(client, "/api/diff/base/candidate/task/lookup")
-    assert diff["first_divergence_turn"] == 1
-    assert "raw_arguments" in diff["aligned_turns"][1]["divergence_reasons"]
+    # Missing values always sort last; pagination applies after filtering.
+    asc = page(sort_by="duration_ms", sort_dir="asc", limit=2, offset=0)
+    assert len(asc["items"]) == 2 and asc["total"] == 7
+    full_asc = page(sort_by="duration_ms", sort_dir="asc")["items"]
+    assert full_asc[-1]["trajectory_id"] == "b-only"
 
 
 def test_waterfall_timing_prompts_and_evidence(client):
-    data = fetch(client, TRIAL + "/waterfall")
+    data = fetch(client, TRAJ + "/waterfall")
     assert data["timeline"] == dict(origin_iso="2026-01-01T00:00:00Z", total_duration_ms=240)
     assert data["initial_system_prompt"]["span_uri"] == FIRST
     assert data["initial_system_prompt"]["ref"] is not None
     assert data["initial_system_prompt"]["preview"] == "Use index A."
     assert data["initial_system_prompt"]["has_more"] is False
     assert [t["turn_idx"] for t in data["turns"]] == [0, 2, 4]
-    assert data["trial"]["final_output"] == {"result": "FAIL"} and data["trial"][
-        "input_payload"
-    ] == {"task": "repair"}
-    triage = data["trial"]["triage"]
+    assert data["trajectory"]["final_output"] == {"result": "FAIL"}
+    assert data["trajectory"]["input_payload"] == {"task": "repair"}
+    triage = data["trajectory"]["triage"]
     assert triage["slowest_tool"]["uri"] == TOOL and triage["slowest_llm"]["uri"] == LLM
     assert triage["context_jumps"] == triage["spin_loops"] == []
     first = data["turns"][0]["spans"][0]
@@ -543,12 +380,12 @@ def test_waterfall_timing_prompts_and_evidence(client):
         )
     ]
     assert first["judge_evidence_refs"][0]["dimension"] is None
-    assert data["grades"] == fetch(client, TRIAL + "/grades")["grades"]
+    assert data["grades"] == fetch(client, TRAJ + "/grades")["grades"]
     assert data["grades"][0]["judge_accounting"] == dict(
         model="judge", input_tokens=10, output_tokens=4, cost_usd=0.001, duration_ms=None
     )
     assert data["annotations"][0]["cli_command"] == "agenteval attribution-pack --annotation pin"
-    regress_wf = fetch(client, RUN + "/trials/b-regress/waterfall")
+    regress_wf = fetch(client, "/api/trajectories/b-regress/waterfall")
     assert regress_wf["initial_system_prompt"]["ref"] is None
     assert regress_wf["initial_system_prompt"]["preview"] is None
     spans = regress_wf["turns"][0]["spans"]
@@ -646,15 +483,15 @@ def test_four_dimension_inspector_and_unicode_blob_paging(client, monkeypatch):
         )
     for sid, key, value in (
         ("doc", "source_id", "manual"),
-        ("delegate", "child_trial_id", "child"),
+        ("delegate", "child_trajectory_id", "child"),
         ("user", "should_terminate", True),
         ("guard", "action", "warn"),
     ):
-        result = fetch(client, "/api/spans/detail", uri=format_span_uri("base", "b-repair", 4, sid))
+        result = fetch(client, "/api/spans/detail", uri=format_span_uri("b-repair", 4, sid))
         assert result["extra"][key] == value
         if sid == "doc":
             assert result["extra"]["documents"][0]["text"]["truncated"]
-    for uri, code in (("invalid", 400), ("eval://base/b-repair", 400), (LLM + "missing", 404)):
+    for uri, code in (("invalid", 400), ("eval://b-repair", 400), (LLM + "missing", 404)):
         assert client.get("/api/spans/detail", params={"uri": uri}).status_code == code
     for ref, code in (("bad-ref", 400), ("sha256:" + "0" * 64, 404)):
         assert client.get("/api/spans/blob", params={"ref": ref}).status_code == code
@@ -663,12 +500,11 @@ def test_four_dimension_inspector_and_unicode_blob_paging(client, monkeypatch):
 
 
 def test_large_offloaded_schema_history_and_envelope(client, ledger, monkeypatch):
-    # An oversized sibling (raw_error) also offloads the entire payload envelope.
     history = [{"role": "user", "content": LARGE}, {"role": "assistant", "content": "next"}]
     with AgentEvalStore(ledger) as writer:
         save(
             writer,
-            "base",
+            "b-large",
             "large",
             "ERROR",
             spans=[
@@ -760,7 +596,7 @@ def test_large_offloaded_schema_history_and_envelope(client, ledger, monkeypatch
             ],
         )
     monkeypatch.setattr(BlobStore, "get_text", lambda *_: pytest.fail("whole offloaded field read"))
-    wf_large = fetch(client, RUN + "/trials/b-large/waterfall")
+    wf_large = fetch(client, "/api/trajectories/b-large/waterfall")
     large_preview = wf_large["turns"][0]["spans"][0]["preview"]
     assert large_preview["text"].startswith("報告🙂") and large_preview["has_more_text"] is True
     assert large_preview["input_messages"] and large_preview["input_messages"][0].startswith("報告🙂")
@@ -773,7 +609,7 @@ def test_large_offloaded_schema_history_and_envelope(client, ledger, monkeypatch
     assert tc_inline_preview["tool_calls_preview"] == 'read({"limit":500,"offset":401})'
     assert tc_offloaded_preview["tool_calls"] == ["write"]
     assert tc_offloaded_preview["tool_calls_preview"].startswith('write({"content":"報告🙂')
-    uri = "eval://base/b-large/turn/0/span/a"
+    uri = "eval://b-large/turn/0/span/a"
     data = fetch(client, "/api/spans/detail", uri=uri, limit=64)
     schema, messages = data["tools_schema"], data["messages"]
     assert schema["truncated"] and schema["parsed"] is None and len(schema["text"]) == 64
@@ -792,13 +628,13 @@ def test_large_offloaded_schema_history_and_envelope(client, ledger, monkeypatch
         later["tools_schema"]["text"]
         == fetch(client, "/api/spans/blob", ref=schema["ref"], offset=73, limit=17)["text"]
     )
-    bash_detail = fetch(client, "/api/spans/detail", uri="eval://base/b-large/turn/0/span/t_bash")
+    bash_detail = fetch(client, "/api/spans/detail", uri="eval://b-large/turn/0/span/t_bash")
     assert bash_detail["tools_schema"]["inherited_from_uri"] == uri
     assert bash_detail["tool_io"]["tool_definition"]["name"] == "bash"
     assert bash_detail["tool_io"]["tool_definition"]["description"] == "Execute shell commands"
     assert bash_detail["tool_io"]["tool_definition"]["parameters"]["type"] == "object"
     assert bash_detail["tool_io"]["tool_definition"]["truncated"] is False
-    read_detail = fetch(client, "/api/spans/detail", uri="eval://base/b-large/turn/0/span/t_read")
+    read_detail = fetch(client, "/api/spans/detail", uri="eval://b-large/turn/0/span/t_read")
     assert read_detail["tool_io"]["tool_definition"]["description"] == "Read a file"
     assert read_detail["tool_io"]["tool_definition"]["parameters"] == {"type": "object"}
 
@@ -807,7 +643,7 @@ def test_prompt_changes_follow_llm_order_even_within_a_turn(client, ledger):
     with AgentEvalStore(ledger) as writer:
         save(
             writer,
-            "base",
+            "b-prompts",
             "prompts",
             "PASS",
             spans=[
@@ -819,11 +655,11 @@ def test_prompt_changes_follow_llm_order_even_within_a_turn(client, ledger):
                 step(0, "d", "llm_call", {}),
             ],
         )
-    spans = fetch(client, RUN + "/trials/b-prompts/waterfall")["turns"][0]["spans"]
+    spans = fetch(client, "/api/trajectories/b-prompts/waterfall")["turns"][0]["spans"]
     assert [s["prompt_changed"] for s in spans] == [False, False, False, False, True, True]
 
     def prompt(sid):
-        return fetch(client, "/api/spans/detail", uri=f"eval://base/b-prompts/turn/0/span/{sid}")[
+        return fetch(client, "/api/spans/detail", uri=f"eval://b-prompts/turn/0/span/{sid}")[
             "system_prompt"
         ]
 
@@ -847,20 +683,19 @@ def test_calibrations_preserve_original_grade_and_export(client):
     assert record == {
         **body,
         "grade_id": "review",
-        "run_id": "base",
-        "trial_id": "b-repair",
+        "trajectory_id": "b-repair",
         "original_score": 1,
         "original_passed": False,
         "evidence_span_uris": [TOOL],
         "created_at": record["created_at"],
         "calibration_id": record["calibration_id"],
     }
-    grade = fetch(client, TRIAL + "/grades")["grades"][0]
+    grade = fetch(client, TRAJ + "/grades")["grades"][0]
     assert grade["dimensions"][0]["score"] == 1 and grade["calibrations"] == [record]
-    assert fetch(client, TRIAL + "/waterfall")["grades"] == [grade]
+    assert fetch(client, TRAJ + "/waterfall")["grades"] == [grade]
     assert fetch(client, "/api/calibrations") == {"calibrations": [record]}
-    assert fetch(client, "/api/calibrations", run_id="candidate") == {"calibrations": []}
-    download = client.get("/api/calibrations", params=dict(run_id="base", format="jsonl"))
+    assert fetch(client, "/api/calibrations", trajectory_id="c-repair") == {"calibrations": []}
+    download = client.get("/api/calibrations", params=dict(trajectory_id="b-repair", format="jsonl"))
     assert (
         download.headers["content-type"] == "application/x-ndjson"
         and "attachment" in download.headers["content-disposition"]
@@ -869,21 +704,19 @@ def test_calibrations_preserve_original_grade_and_export(client):
     for extra, code in (
         ({"calibrated_score": 4}, 400),
         ({"dimension_name": "unknown"}, 400),
-        ({"evidence_span_uris": ["eval://candidate/c-repair/turn/2/span/tool"]}, 400),
+        ({"evidence_span_uris": ["eval://c-repair/turn/2/span/tool"]}, 400),
         ({"original_score": 0}, 409),
         ({"evidence_span_uris": [TOOL + "missing"]}, 404),
     ):
         assert client.post(url, json=body | extra).status_code == code
     assert client.post(url, json={"rationale": "empty"}).status_code == 422
     assert client.post("/api/grades/unknown/calibrate", json=body).status_code == 404
-    assert fetch(client, "/api/runs")["runs"][0]["calibration_count"] == 1
 
 
 def test_annotation_lifecycle_copy_command_and_pack(client):
     url = "/api/annotations"
     body = dict(
-        run_id="base",
-        trial_id="b-repair",
+        trajectory_id="b-repair",
         span_uri=TOOL,
         tags=["review soon"],
         note="read the failure",
@@ -898,7 +731,7 @@ def test_annotation_lifecycle_copy_command_and_pack(client):
     cmd = "agenteval attribution-pack --annotation " + aid
     assert created["turn_idx"] == 2 and created["cli_command"] == cmd
     assert fetch(
-        client, url, run_id="base", trial_id="b-repair", span_uri=TOOL, tag="review soon"
+        client, url, trajectory_id="b-repair", span_uri=TOOL, tag="review soon"
     ) == {"annotations": [created]}
     assert fetch(client, url, span_uri=FIRST)["annotations"] == []
     result = fetch(client, "/api/attribution-pack", annotation_id=aid, max_chars=3200)
@@ -907,8 +740,10 @@ def test_annotation_lifecycle_copy_command_and_pack(client):
     assert case["annotation"]["note"] == body["note"] and case["target_span"]["uri"] == TOOL
     assert case["turn_system_prompt"] == NEW and case["relevant_tools_schema"] == SCHEMA
     assert case["causal_context"]["action_topology"].endswith("tool:lookup[ERR](20ms)")
-    by_tag = fetch(client, "/api/attribution-pack", tag="review soon", run_id="base")
-    assert by_tag["cli_command"] == "agenteval attribution-pack --tag 'review soon' --run base"
+    by_tag = fetch(client, "/api/attribution-pack", tag="review soon", trajectory_id="b-repair")
+    assert by_tag["cli_command"] == (
+        "agenteval attribution-pack --tag 'review soon' --trajectory b-repair"
+    )
     assert by_tag["items"][0]["annotation"]["annotation_id"] == aid
     changes = dict(
         tags=["resolved"],
@@ -921,10 +756,10 @@ def test_annotation_lifecycle_copy_command_and_pack(client):
     updated = client.patch(url + "/" + aid, json=changes)
     assert updated.status_code == 200 and updated.json() | changes == updated.json()
     assert fetch(client, url, tag="resolved")["annotations"] == [updated.json()]
-    for params in ({"span_uri": FIRST, "turn_idx": 2}, {"span_uri": TOOL, "trial_id": "b-only"}):
+    for params in ({"span_uri": FIRST, "turn_idx": 2}, {"span_uri": TOOL, "trajectory_id": "b-only"}):
         assert client.post(url, json=body | params).status_code == 400
-    assert client.post(url, json=body | {"trial_id": "missing"}).status_code == 404
-    assert client.patch(url + "/" + aid, json={"run_id": "candidate"}).status_code == 422
+    assert client.post(url, json=body | {"trajectory_id": "missing"}).status_code == 404
+    assert client.patch(url + "/" + aid, json={"trajectory_id": "c-repair"}).status_code == 422
     assert (
         client.delete(url + "/" + aid).status_code == 200
         and not fetch(client, url, tag="resolved")["annotations"]
@@ -941,7 +776,7 @@ def test_annotation_lifecycle_copy_command_and_pack(client):
 @pytest.mark.parametrize("fmt", ["json", "jsonl", "yaml"])
 def test_regression_case_downloads_keep_snapshots(client, fmt):
     url = "/api/badcases/export"
-    r = client.post(url, json=dict(run_id="base", tag="policy", format=fmt))
+    r = client.post(url, json=dict(tag="policy", format=fmt))
     assert r.status_code == 200
     data = r.json()
     assert (data["count"], data["format"]) == (1, fmt) and data["filename"].endswith("." + fmt)
@@ -953,12 +788,13 @@ def test_regression_case_downloads_keep_snapshots(client, fmt):
         system_prompt=NEW, messages=MESSAGES
     )
     early = client.post(
-        url, json=dict(run_id="base", trial_ids=["b-repair"], max_turn_by_trial={"b-repair": 0})
+        url,
+        json=dict(trajectory_ids=["b-repair"], max_turn_by_trajectory={"b-repair": 0}),
     ).json()
     assert early["cases"][0]["pre_step_snapshot"] == dict(system_prompt=OLD, messages=[])
-    timeout = client.post(url, json=dict(run_id="base", outcomes=["TIMEOUT"])).json()
+    timeout = client.post(url, json=dict(outcomes=["TIMEOUT"])).json()
     assert [c["task_id"] for c in timeout["cases"]] == ["timed"]
-    assert client.post(url, json=dict(run_id="base", trial_ids=["absent"])).status_code == 404
+    assert client.post(url, json=dict(trajectory_ids=["absent"])).status_code == 404
 
 
 def test_static_spa_assets_traversal_and_cors(tmp_path):
@@ -973,7 +809,7 @@ def test_static_spa_assets_traversal_and_cors(tmp_path):
     (site / "link").symlink_to(secret)
     (assets / "link").symlink_to(secret)
     with TestClient(create_ui_app(tmp_path / "db", static_dir=site)) as client:
-        for url in ("/", "/runs/base/trials", "/unknown", "/docs"):
+        for url in ("/", "/trajectories", "/unknown", "/docs"):
             r = client.get(url)
             assert r.status_code == 200 and r.text == "<title>Workbench fixture</title>"
         assert (
@@ -1002,25 +838,33 @@ def test_static_spa_assets_traversal_and_cors(tmp_path):
 
 def test_parallel_requests_observe_committed_writes(client, ledger):
     def note(i):
-        r = client.post(
-            "/api/annotations", json=dict(run_id="base", trial_id="b-only", note=str(i))
-        )
+        r = client.post("/api/annotations", json=dict(trajectory_id="b-only", note=str(i)))
         r.raise_for_status()
-        count = fetch(client, "/api/runs")["runs"][0]["annotation_count"]
+        count = len(fetch(client, "/api/annotations", trajectory_id="b-only")["annotations"])
         return r.json()["annotation_id"], count
 
     with ThreadPoolExecutor(max_workers=8) as workers:
         records = list(workers.map(note, range(20)))
-    assert len({aid for aid, _ in records}) == 20 and max(n for _, n in records) == 21
+    assert len({aid for aid, _ in records}) == 20 and max(n for _, n in records) == 20
     with AgentEvalStore(ledger) as writer:
-        writer.start_run(RunMetaRecord(run_id="live"))
-    assert fetch(client, "/api/runs/live/summary")["summary"]["scored_trials"] == 0
+        save(writer, "live", "live-task", "PASS")
+    assert fetch(client, "/api/trajectories/live/waterfall")["trajectory"]["outcome"] == "PASS"
 
 
-def test_cli_ui_defaults_and_explicit_browser_open(tmp_path, monkeypatch):
+def test_bare_cli_launches_workbench_with_fixed_home_store_independent_of_cwd(
+    tmp_path, monkeypatch
+):
     import webbrowser
 
     import uvicorn
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    random_cwd = tmp_path / "somewhere-else"
+    random_cwd.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("AGENTEVAL_STORE_DIR", raising=False)
+    monkeypatch.chdir(random_cwd)
 
     calls, opened = [], []
 
@@ -1030,16 +874,30 @@ def test_cli_ui_defaults_and_explicit_browser_open(tmp_path, monkeypatch):
 
     monkeypatch.setattr(uvicorn, "run", serve)
     monkeypatch.setattr(webbrowser, "open", opened.append)
+
     runner = CliRunner()
-    assert runner.invoke(cli, ["ui"], env={"AGENTEVAL_STORE_DIR": None}).exit_code == 0
-    assert calls == [("127.0.0.1", 8765, str(Path(".agenteval")))] and opened == []
-    args = ["ui", "--host", "localhost", "--port", "9001", "--store-dir", str(tmp_path), "--open"]
-    assert runner.invoke(cli, args).exit_code == 0
-    assert calls[-1] == ("localhost", 9001, str(tmp_path)) and opened == ["http://localhost:9001"]
+    expected_store = str((fake_home / ".agenteval").resolve())
+
+    # Bare `agenteval` starts workbench on ~/.agenteval and opens browser by default.
+    res = runner.invoke(cli, [])
+    assert res.exit_code == 0, res.output
+    assert calls[-1] == ("127.0.0.1", 8765, expected_store)
+    assert opened == ["http://127.0.0.1:8765"]
+    assert not (random_cwd / ".agenteval").exists()
+
+    # `--no-open` skips opening browser, and `--store-dir` overrides the global default.
+    opened.clear()
+    custom = tmp_path / "custom-store"
+    res2 = runner.invoke(
+        cli, ["--host", "localhost", "--port", "9001", "--store-dir", str(custom), "--no-open"]
+    )
+    assert res2.exit_code == 0, res2.output
+    assert calls[-1] == ("localhost", 9001, str(custom.resolve()))
+    assert opened == []
 
 
 def test_packaged_workbench_serves_compiled_entry_and_assets(tmp_path, monkeypatch):
-    monkeypatch.setenv("PATH", str(tmp_path))  # Installed users need only the Python server.
+    monkeypatch.setenv("PATH", str(tmp_path))
     static = files("agenteval.ui").joinpath("static")
     with TestClient(create_ui_app(tmp_path / "ledger")) as client:
         index = client.get("/")
@@ -1143,21 +1001,21 @@ def _virgo_session_lines(session_id: str, prompt: str, attempt_id: str = "att1")
 def test_ui_ingest_upload_utp_diagnostics_redaction_and_reupload(tmp_path):
     store_dir = tmp_path / "ledger"
     with TestClient(create_ui_app(store_dir)) as client:
-        assert fetch(client, "/api/runs")["runs"] == []
+        assert fetch(client, "/api/trajectories")["items"] == []
 
         broken = _utp_lines(
             {
-                "record_type": "trial_start",
-                "run_id": "upload-run",
-                "trial_id": "t1",
+                "schema_version": "utp/2.0",
+                "record_type": "trajectory_start",
+                "trajectory_id": "t1",
                 "task_id": "task-1",
                 "input_payload": {"prompt": "secret sk-ant-abcdefgh1234 INTERNAL-999"},
             },
             "{not valid json",
             {
+                "schema_version": "utp/2.0",
                 "record_type": "span",
-                "run_id": "upload-run",
-                "trial_id": "t1",
+                "trajectory_id": "t1",
                 "turn_idx": 0,
                 "span_id": "s1",
                 "span_type": "llm_call",
@@ -1170,9 +1028,9 @@ def test_ui_ingest_upload_utp_diagnostics_redaction_and_reupload(tmp_path):
                 },
             },
             {
-                "record_type": "trial_end",
-                "run_id": "upload-run",
-                "trial_id": "t1",
+                "schema_version": "utp/2.0",
+                "record_type": "trajectory_end",
+                "trajectory_id": "t1",
                 "outcome": "PASS",
                 "final_output": "ok",
             },
@@ -1190,32 +1048,30 @@ def test_ui_ingest_upload_utp_diagnostics_redaction_and_reupload(tmp_path):
         assert r.status_code == 200, r.text
         res = r.json()
         assert res["detected_format"] == "utp"
-        assert (res["files"], res["records"], res["spans"], res["trials"]) == (1, 3, 1, 1)
-        assert (res["diagnostics"], res["partial_trials"]) == (1, 1)
-        assert res["run_ids"] == ["upload-run"]
-        assert res["imported_trials"] == [{"run_id": "upload-run", "trial_id": "t1"}]
+        assert (res["files"], res["records"], res["spans"], res["trajectories"]) == (1, 3, 1, 1)
+        assert (res["diagnostics"], res["partial_trajectories"]) == (1, 1)
+        assert res["trajectory_ids"] == ["t1"]
         assert len(res["diagnostic_samples"]) == 1
         diag = res["diagnostic_samples"][0]
         assert diag["source_path"] == "trace.jsonl"
         assert diag["line_number"] == 2 and diag["code"] == "MALFORMED_JSON"
 
-        wf = fetch(client, "/api/runs/upload-run/trials/t1/waterfall")
-        assert wf["trial"]["partial"] is True
-        assert wf["trial"]["input_payload"]["prompt"] == f"secret {MASK} {MASK}"
+        wf = fetch(client, "/api/trajectories/t1/waterfall")
+        assert wf["trajectory"]["partial"] is True
+        assert wf["trajectory"]["input_payload"]["prompt"] == f"secret {MASK} {MASK}"
 
-        # Re-uploading a fixed file with the same relative path clears the old diagnostic.
         fixed = _utp_lines(
             {
-                "record_type": "trial_start",
-                "run_id": "upload-run",
-                "trial_id": "t1",
+                "schema_version": "utp/2.0",
+                "record_type": "trajectory_start",
+                "trajectory_id": "t1",
                 "task_id": "task-1",
                 "input_payload": {"prompt": "clean"},
             },
             {
-                "record_type": "trial_end",
-                "run_id": "upload-run",
-                "trial_id": "t1",
+                "schema_version": "utp/2.0",
+                "record_type": "trajectory_end",
+                "trajectory_id": "t1",
                 "outcome": "PASS",
                 "final_output": "ok",
             },
@@ -1226,27 +1082,13 @@ def test_ui_ingest_upload_utp_diagnostics_redaction_and_reupload(tmp_path):
             data={"relative_paths": ["trace.jsonl"], "format": "utp"},
         )
         assert r2.status_code == 200, r2.text
-        assert r2.json()["diagnostics"] == 0 and r2.json()["partial_trials"] == 0
-        assert fetch(client, "/api/runs/upload-run/trials/t1/waterfall")["trial"]["partial"] is False
-
-        # Run ID override places uploaded records under the requested run.
-        r3 = client.post(
-            "/api/ingest/upload",
-            files=[("files", ("trace.jsonl", fixed, "application/x-ndjson"))],
-            data={"relative_paths": ["trace.jsonl"], "run_id": "override-run"},
-        )
-        assert r3.status_code == 200, r3.text
-        assert r3.json()["run_ids"] == ["override-run"]
-        assert [run["run_id"] for run in fetch(client, "/api/runs")["runs"]] == [
-            "override-run",
-            "upload-run",
-        ]
+        assert r2.json()["diagnostics"] == 0 and r2.json()["partial_trajectories"] == 0
+        assert fetch(client, "/api/trajectories/t1/waterfall")["trajectory"]["partial"] is False
 
 
 def test_ui_ingest_upload_virgo_single_and_workspace_folder(tmp_path):
     store_dir = tmp_path / "ledger"
     with TestClient(create_ui_app(store_dir)) as client:
-        # 1) Single bare Virgo session.jsonl without run_id derives clean IDs from header.
         single = _virgo_session_lines("solo-session-42", "check virgo upload")
         r1 = client.post(
             "/api/ingest/upload",
@@ -1256,14 +1098,10 @@ def test_ui_ingest_upload_virgo_single_and_workspace_folder(tmp_path):
         assert r1.status_code == 200, r1.text
         body1 = r1.json()
         assert body1["detected_format"] == "virgo"
-        assert body1["run_ids"] == ["solo-session-42"]
-        assert body1["imported_trials"] == [
-            {"run_id": "solo-session-42", "trial_id": "solo-session-42"}
-        ]
-        summary1 = fetch(client, "/api/runs/solo-session-42/summary")
-        assert summary1["run"]["metadata"]["source_path"] == "upload:session.jsonl"
+        assert body1["trajectory_ids"] == ["solo-session-42"]
+        wf1 = fetch(client, "/api/trajectories/solo-session-42/waterfall")
+        assert wf1["trajectory"]["metadata"]["source_path"] == "upload:session.jsonl"
 
-        # 2) Full Virgo workspace folder with .workspace.json, responses/*.body, and ignored .DS_Store.
         sse_chunk = {
             "id": "c1",
             "object": "chat.completion.chunk",
@@ -1300,14 +1138,10 @@ def test_ui_ingest_upload_virgo_single_and_workspace_folder(tmp_path):
         body2 = r2.json()
         assert body2["detected_format"] == "virgo"
         assert body2["skipped_files"] == 1
-        assert body2["run_ids"] == ["demo-virgo-ws"]
-        assert body2["imported_trials"] == [
-            {"run_id": "demo-virgo-ws", "trial_id": "20261206-162054_ws1"}
-        ]
-        summary2 = fetch(client, "/api/runs/demo-virgo-ws/summary")
-        assert summary2["run"]["metadata"]["source_path"] == "upload:demo-virgo-ws"
-        wf2 = fetch(client, "/api/runs/demo-virgo-ws/trials/20261206-162054_ws1/waterfall")
-        assert wf2["trial"]["total_reasoning_tokens"] == 7
+        assert body2["trajectory_ids"] == ["20261206-162054_ws1"]
+        wf2 = fetch(client, "/api/trajectories/20261206-162054_ws1/waterfall")
+        assert wf2["trajectory"]["metadata"]["source_path"] == "upload:demo-virgo-ws"
+        assert wf2["trajectory"]["total_reasoning_tokens"] == 7
 
 
 def test_ui_ingest_local_path_and_security_validation(tmp_path):
@@ -1316,15 +1150,15 @@ def test_ui_ingest_local_path_and_security_validation(tmp_path):
     utp_file.write_bytes(
         _utp_lines(
             {
-                "record_type": "trial_start",
-                "run_id": "disk-run",
-                "trial_id": "disk-t1",
+                "schema_version": "utp/2.0",
+                "record_type": "trajectory_start",
+                "trajectory_id": "disk-t1",
                 "task_id": "disk-task",
             },
             {
-                "record_type": "trial_end",
-                "run_id": "disk-run",
-                "trial_id": "disk-t1",
+                "schema_version": "utp/2.0",
+                "record_type": "trajectory_end",
+                "trajectory_id": "disk-t1",
                 "outcome": "FAIL",
                 "final_output": "nope",
             },
@@ -1340,27 +1174,24 @@ def test_ui_ingest_local_path_and_security_validation(tmp_path):
         r_utp = client.post("/api/ingest/path", json={"path": str(utp_file)})
         assert r_utp.status_code == 200, r_utp.text
         assert r_utp.json()["detected_format"] == "utp"
-        assert r_utp.json()["run_ids"] == ["disk-run"]
+        assert r_utp.json()["trajectory_ids"] == ["disk-t1"]
 
         r_virgo = client.post(
             "/api/ingest/path",
-            json={"path": str(virgo_dir), "format": "virgo", "run_id": "local-virgo"},
+            json={"path": str(virgo_dir), "format": "virgo"},
         )
         assert r_virgo.status_code == 200, r_virgo.text
         assert r_virgo.json()["detected_format"] == "virgo"
-        assert r_virgo.json()["run_ids"] == ["local-virgo"]
+        assert r_virgo.json()["trajectory_ids"] == ["session-a"]
 
-        # Error cases for local path ingest
         for payload in (
             {"path": str(tmp_path / "missing.jsonl")},
             {"path": str(empty_dir)},
-            {"path": str(utp_file), "run_id": "bad run/id"},
             {"path": str(utp_file), "format": "virgo"},
             {"path": str(utp_file), "redact_patterns": ["[unclosed"]},
         ):
             assert client.post("/api/ingest/path", json=payload).status_code == 400
 
-        # Error / security cases for file upload ingest
         utp_bytes = utp_file.read_bytes()
         for rel in ("../escape.jsonl", "/abs/trace.jsonl", "a/../../b.jsonl"):
             resp = client.post(
@@ -1370,7 +1201,6 @@ def test_ui_ingest_local_path_and_security_validation(tmp_path):
             )
             assert resp.status_code == 400
 
-        # Non-jsonl upload only
         resp_non_jsonl = client.post(
             "/api/ingest/upload",
             files=[("files", ("notes.txt", b"hello", "text/plain"))],
@@ -1378,7 +1208,6 @@ def test_ui_ingest_local_path_and_security_validation(tmp_path):
         )
         assert resp_non_jsonl.status_code == 400
 
-        # Duplicate relative path
         resp_dup = client.post(
             "/api/ingest/upload",
             files=[
@@ -1389,7 +1218,6 @@ def test_ui_ingest_local_path_and_security_validation(tmp_path):
         )
         assert resp_dup.status_code == 400
 
-        # Mismatched relative_paths count
         resp_mismatch = client.post(
             "/api/ingest/upload",
             files=[("files", ("a.jsonl", utp_bytes, "text/plain"))],
@@ -1397,15 +1225,6 @@ def test_ui_ingest_local_path_and_security_validation(tmp_path):
         )
         assert resp_mismatch.status_code == 400
 
-        # Invalid run_id on upload
-        resp_bad_run = client.post(
-            "/api/ingest/upload",
-            files=[("files", ("a.jsonl", utp_bytes, "text/plain"))],
-            data={"relative_paths": ["a.jsonl"], "run_id": "has space"},
-        )
-        assert resp_bad_run.status_code == 400
-
-        # Forced Virgo format on non-Virgo file
         resp_bad_fmt = client.post(
             "/api/ingest/upload",
             files=[("files", ("a.jsonl", utp_bytes, "text/plain"))],

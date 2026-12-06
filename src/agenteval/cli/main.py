@@ -13,44 +13,125 @@ from pathlib import Path
 import click
 
 from agenteval import __version__
+from agenteval._config import STORE_DIR_ENV, default_store_dir, resolve_store_dir
 from agenteval.analytics.attribution import (
     annotations,
     build_attribution_pack,
     export_badcases,
     format_attribution_text,
-    search_run,
+    search_trajectories,
     serialize_badcases,
 )
 from agenteval.analytics.inspector import format_inspect_text, inspect_target
-from agenteval.analytics.stats import (
-    diff_runs,
-    format_diff_text,
-    format_summary_text,
-    summarize_run,
-)
-from agenteval.analytics.triage import format_triage_text, triage_run
+from agenteval.analytics.stats import diff_trajectories, format_trajectory_diff_text
+from agenteval.analytics.triage import format_triage_text, triage_trajectories
 from agenteval.protocol.redaction import RedactionConfig, Redactor
 from agenteval.protocol.utp import Outcome, SpanType, canonical_json
 from agenteval.protocol.validation import DEFAULT_MAX_RECORD_BYTES
 from agenteval.storage import AgentEvalStore
 
 
-@click.group(help="AgentEval: Domain-agnostic agent evaluation and trajectory attribution CLI.")
+def _effective_store_dir(store_dir: Path | None) -> Path:
+    if store_dir is not None:
+        return resolve_store_dir(store_dir)
+    ctx = click.get_current_context(silent=True)
+    if ctx is not None:
+        root = ctx.find_root()
+        if isinstance(root.obj, dict) and root.obj.get("store_dir") is not None:
+            return resolve_store_dir(root.obj["store_dir"])
+    return resolve_store_dir(None)
+
+
+def _serve_ui(host: str, port: int, store_dir: Path | None, *, open_browser: bool) -> None:
+    import webbrowser
+
+    import uvicorn
+
+    from agenteval.ui import create_ui_app
+
+    resolved = _effective_store_dir(store_dir)
+    app = create_ui_app(resolved)
+    address = f"[{host}]" if ":" in host else host
+    url = f"http://{address}:{port}"
+    click.echo(f"AgentEval Workbench: {url} (store: {resolved})")
+    if open_browser:
+        webbrowser.open(url)
+    uvicorn.run(app, host=host, port=port)
+
+
+def _store_option(fn):
+    return click.option(
+        "--store-dir",
+        envvar=STORE_DIR_ENV,
+        default=None,
+        type=click.Path(file_okay=False, path_type=Path),
+        help=f"Ledger directory (defaults to {default_store_dir()}).",
+    )(fn)
+
+
+@click.group(
+    invoke_without_command=True,
+    help="AgentEval: Local agent trajectory workbench and analysis CLI.",
+)
 @click.version_option(version=__version__, prog_name="agenteval")
-def cli() -> None:
-    """Root command group."""
+@click.option("--host", default="127.0.0.1", show_default=True, help="Workbench bind host.")
+@click.option(
+    "--port",
+    type=click.IntRange(1, 65535),
+    default=8765,
+    show_default=True,
+    help="Workbench bind port.",
+)
+@_store_option
+@click.option(
+    "--no-open",
+    is_flag=True,
+    help="Start the workbench without automatically opening a browser tab.",
+)
+@click.pass_context
+def cli(ctx: click.Context, host: str, port: int, store_dir: Path | None, no_open: bool) -> None:
+    """Launch the AgentEval workbench when invoked without a subcommand."""
+    ctx.ensure_object(dict)
+    ctx.obj["store_dir"] = store_dir
+    if ctx.invoked_subcommand is None:
+        _serve_ui(host, port, store_dir, open_browser=not no_open)
+
+
+@cli.command()
+@click.option("--host", default="127.0.0.1", show_default=True)
+@click.option("--port", type=click.IntRange(1, 65535), default=8765, show_default=True)
+@_store_option
+@click.option(
+    "--open/--no-open",
+    "open_browser",
+    default=True,
+    show_default=True,
+    help="Open the workbench in your browser.",
+)
+def ui(host: str, port: int, store_dir: Path | None, open_browser: bool) -> None:
+    """Serve the local trajectory workbench."""
+    _serve_ui(host, port, store_dir, open_browser=open_browser)
+
+
+def _ledger_command(fn):
+    @_store_option
+    @click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON.")
+    @wraps(fn)
+    def wrapped(*args, store_dir, **kwargs):
+        try:
+            with AgentEvalStore(_effective_store_dir(store_dir)) as store:
+                return fn(store, *args, **kwargs)
+        except KeyError as exc:
+            raise click.ClickException(f"No matching record: {exc.args[0]}") from exc
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            raise click.ClickException(str(exc)) from exc
+
+    return wrapped
 
 
 @cli.command()
 @click.argument("path", type=click.Path(exists=True, path_type=Path))
-@click.option(
-    "--store-dir",
-    envvar="AGENTEVAL_STORE_DIR",
-    default=".agenteval",
-    type=click.Path(file_okay=False, path_type=Path),
-    show_default=True,
-)
-@click.option("--run-id", help="Import records under this run ID.")
+@_store_option
 @click.option(
     "--format",
     "source_format",
@@ -72,25 +153,23 @@ def cli() -> None:
 @click.option("--json", "as_json", is_flag=True, help="Print a machine-readable ingest report.")
 def ingest(
     path: Path,
-    store_dir: Path,
-    run_id: str | None,
+    store_dir: Path | None,
     source_format: str,
     max_record_bytes: int,
     redact_pattern: tuple[str, ...],
     no_default_redaction: bool,
     as_json: bool,
 ) -> None:
-    """Import UTP JSONL traces or Virgo session directories into the ledger."""
+    """Import UTP v2 JSONL traces or Virgo session directories into the ledger."""
     from agenteval.importers import build_redactor, ingest_source
 
     try:
         redactor = build_redactor(redact_pattern, use_default_redaction=not no_default_redaction)
-        with AgentEvalStore(store_dir) as store:
+        with AgentEvalStore(_effective_store_dir(store_dir)) as store:
             summary = ingest_source(
                 store,
                 path,
                 source_format=source_format,
-                run_id=run_id,
                 redactor=redactor,
                 max_record_bytes=max_record_bytes,
             )
@@ -100,15 +179,54 @@ def ingest(
     click.echo(json.dumps(counts) if as_json else " ".join(f"{k}={v}" for k, v in counts.items()))
 
 
+@cli.command("ls")
+@click.option("--outcome", type=click.Choice(list(Outcome)))
+@click.option("--limit", type=click.IntRange(min=1), default=50, show_default=True)
+@_ledger_command
+def list_command(store: AgentEvalStore, outcome: str | None, limit: int, as_json: bool) -> None:
+    """List trajectories stored in the local ledger."""
+    rows = store.list_trajectories(outcome=outcome, limit=limit)
+    if as_json:
+        click.echo(canonical_json(rows))
+        return
+    if not rows:
+        click.echo("(no trajectories)")
+        return
+    for r in rows:
+        partial = " PARTIAL" if r["partial"] else ""
+        label = r["title"] or r["task_id"] or ""
+        ms = f"{r['duration_ms']:g}ms" if r["duration_ms"] is not None else "-"
+        click.echo(
+            f"{r['trajectory_id']}  {r['outcome']}{partial}  "
+            f"{r['turn_count']}t/{r['span_count']}s  {ms}"
+            + (f"  {label}" if label else "")
+        )
+
+
+@cli.command("rm")
+@click.argument("trajectory_ids", nargs=-1, required=True)
+@_ledger_command
+def remove_command(
+    store: AgentEvalStore, trajectory_ids: tuple[str, ...], as_json: bool
+) -> None:
+    """Delete one or more trajectories from the local ledger."""
+    deleted = store.delete_trajectories(trajectory_ids)
+    if not deleted:
+        raise KeyError(trajectory_ids[0])
+    if as_json:
+        click.echo(canonical_json({"deleted": deleted, "count": len(deleted)}))
+    else:
+        click.echo(f"Deleted {len(deleted)} trajectory(s): {', '.join(deleted)}")
+
+
 @cli.command()
 @click.option("--upstream", required=True)
 @click.option("--host", default="127.0.0.1", show_default=True)
 @click.option("--port", type=click.IntRange(1, 65535), default=8787, show_default=True)
-@click.option("--run-id")
 @click.option("--output", type=click.Path(dir_okay=False, path_type=Path))
-@click.option("--store-dir", type=click.Path(file_okay=False, path_type=Path))
+@_store_option
 @click.option("--provider", type=click.Choice(["auto", "openai", "anthropic"]), default="auto")
-@click.option("--default-trial-id")
+@click.option("--default-trajectory-id")
 @click.option("--redact-pattern", multiple=True)
 @click.option(
     "--no-default-redaction",
@@ -120,11 +238,10 @@ def proxy(
     upstream,
     host,
     port,
-    run_id,
     output,
     store_dir,
     provider,
-    default_trial_id,
+    default_trajectory_id,
     redact_pattern,
     no_default_redaction,
     allow_upstream_header,
@@ -134,13 +251,14 @@ def proxy(
 
     from agenteval.proxy import ProxyConfig, create_proxy_app
 
+    resolved_store = _effective_store_dir(store_dir) if store_dir is not None or output is None else None
     try:
         config = ProxyConfig(
             upstream=upstream,
             output_path=output,
-            store_dir=store_dir,
+            store_dir=resolved_store,
             provider=provider,
-            default_trial_id=default_trial_id,
+            default_trajectory_id=default_trajectory_id,
             allow_upstream_header=allow_upstream_header,
             redactor=Redactor(
                 RedactionConfig(
@@ -148,214 +266,57 @@ def proxy(
                     use_default_patterns=not no_default_redaction,
                 )
             ),
-            **({"run_id": run_id} if run_id is not None else {}),
         )
     except (ValueError, re.error) as exc:
         raise click.BadParameter(str(exc)) from exc
     uvicorn.run(create_proxy_app(config), host=host, port=port)
 
 
-@cli.command()
-@click.option("--host", default="127.0.0.1", show_default=True)
-@click.option("--port", type=click.IntRange(1, 65535), default=8765, show_default=True)
-@click.option(
-    "--store-dir",
-    envvar="AGENTEVAL_STORE_DIR",
-    default=".agenteval",
-    type=click.Path(file_okay=False, path_type=Path),
-    show_default=True,
-)
-@click.option("--open", "open_browser", is_flag=True, help="Open the workbench in your browser.")
-def ui(host, port, store_dir, open_browser):
-    """Serve the local evaluation workbench."""
-    import webbrowser
-
-    import uvicorn
-
-    from agenteval.ui import create_ui_app
-
-    app = create_ui_app(store_dir)
-    if open_browser:
-        address = f"[{host}]" if ":" in host else host
-        webbrowser.open(f"http://{address}:{port}")
-    uvicorn.run(app, host=host, port=port)
-
-
-@cli.command("verify-adapter")
-@click.option("--trace", type=click.Path(path_type=Path))
-@click.option("--adapter-cmd")
-@click.option("--trace-out", type=click.Path(path_type=Path))
-@click.option(
-    "--timeout", type=click.FloatRange(min=0, min_open=True), default=60, show_default=True
-)
-@click.option("--sut-repo", type=click.Path(exists=True, file_okay=False, path_type=Path))
-@click.option("--allowed-path", multiple=True, default=("eval_adapter/",), show_default=True)
-@click.option("--json", "as_json", is_flag=True)
-def verify_adapter_command(trace, adapter_cmd, trace_out, timeout, sut_repo, allowed_path, as_json):
-    """Audit an existing trace or execute an external adapter probe."""
-    from agenteval.onboarding import verify_adapter
-
-    try:
-        report = verify_adapter(
-            trace,
-            adapter_cmd=adapter_cmd,
-            trace_out=trace_out,
-            timeout=timeout,
-            sut_repo=sut_repo,
-            allowed_paths=allowed_path,
-        )
-    except ValueError as exc:
-        raise click.UsageError(str(exc)) from exc
-    click.echo(report.to_json() if as_json else report.format_text())
-    if not report.passed:
-        raise click.exceptions.Exit(1)
-
-
-@cli.group()
-def onboarding():
-    """Scaffold an external adapter and read the builder guide."""
-
-
-@onboarding.command("show-skill")
-def show_skill():
-    """Print the bundled builder guide."""
-    from agenteval.onboarding import get_onboarding_skill_text
-
-    click.echo(get_onboarding_skill_text(), nl=False)
-
-
-@onboarding.command("init")
-@click.option("--template", required=True, type=click.Choice(["A", "B", "C"]))
-@click.option("--out", required=True, type=click.Path(file_okay=False, path_type=Path))
-def init_template(template, out):
-    """Copy the selected external adapter into OUT."""
-    from agenteval.onboarding import copy_template
-
-    try:
-        for path in copy_template(template, out):
-            click.echo(path)
-    except OSError as exc:
-        raise click.ClickException(str(exc)) from exc
-
-
-def _ledger_command(fn):
-    @click.option(
-        "--store-dir",
-        envvar="AGENTEVAL_STORE_DIR",
-        default=".agenteval",
-        type=click.Path(file_okay=False, path_type=Path),
-        show_default=True,
-    )
-    @click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON.")
-    @wraps(fn)
-    def wrapped(*args, store_dir, **kwargs):
-        try:
-            with AgentEvalStore(store_dir) as store:
-                return fn(store, *args, **kwargs)
-        except KeyError as exc:
-            raise click.ClickException(f"No matching record: {exc.args[0]}") from exc
-        except (ValueError, OSError, sqlite3.Error) as exc:
-            raise click.ClickException(str(exc)) from exc
-
-    return wrapped
-
-
-@cli.command("run")
-@click.argument("manifest", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-@click.option(
-    "--store-dir",
-    envvar="AGENTEVAL_STORE_DIR",
-    default=".agenteval",
-    type=click.Path(file_okay=False, path_type=Path),
-    show_default=True,
-)
-@click.option("--run-id")
-@click.option("--concurrency", type=click.IntRange(min=1))
-@click.option("--resume", is_flag=True, default=None)
-@click.option("--json", "as_json", is_flag=True)
-def run_command(manifest, store_dir, run_id, concurrency, resume, as_json):
-    """Execute a YAML or JSON manifest and checkpoint each trial."""
-    from agenteval.runner.engine import run_manifest
-    from agenteval.runner.manifest import load_manifest
-
-    try:
-        report = asyncio.run(
-            run_manifest(
-                load_manifest(manifest),
-                store_dir=store_dir,
-                run_id_override=run_id,
-                concurrency_override=concurrency,
-                resume=resume,
-            )
-        )
-    except (ValueError, OSError, KeyError, sqlite3.Error) as exc:
-        raise click.ClickException(str(exc)) from exc
-    counts = " ".join(f"{key}={count}" for key, count in sorted(report.outcomes.items()))
-    click.echo(
-        canonical_json(asdict(report))
-        if as_json
-        else f"{report.run_id} | executed={report.executed} skipped={report.skipped} | {counts}"
-    )
-
-
 @cli.command("judge")
-@click.argument("run_id")
+@click.argument("trajectory_ids", nargs=-1)
 @click.option(
     "--rubric", required=True, type=click.Path(exists=True, dir_okay=False, path_type=Path)
 )
-@click.option("--trial", "trial_ids", multiple=True)
 @_ledger_command
-def judge_command(store, run_id, rubric, trial_ids, as_json):
-    """Apply an evidence-bound rubric to saved trials."""
-    from agenteval.graders.llm_judge import judge_run, load_rubric
+def judge_command(store, trajectory_ids, rubric, as_json):
+    """Apply an evidence-bound rubric to saved trajectories."""
+    from agenteval.graders.llm_judge import judge_trajectories, load_rubric
 
-    grades = asyncio.run(judge_run(store, run_id, load_rubric(rubric), trial_ids=trial_ids or None))
+    grades = asyncio.run(
+        judge_trajectories(store, load_rubric(rubric), trajectory_ids=trajectory_ids or None)
+    )
     if as_json:
         click.echo(canonical_json([g.model_dump() for g in grades]))
     else:
-        click.echo(f"{run_id} | {len(grades)} grades")
+        click.echo(f"{len(grades)} grades")
         for g in grades:
             verdict = {True: "PASS", False: "FAIL", None: "UNSCORED"}[g.passed]
-            click.echo(f"{g.trial_id} {g.grader_name} {verdict} score={g.score}")
+            click.echo(f"{g.trajectory_id} {g.grader_name} {verdict} score={g.score}")
 
 
 @cli.command()
-@click.argument("run_id")
+@click.argument("left_id")
+@click.argument("right_id")
 @click.option("--top-errors", type=click.IntRange(min=0), default=8)
 @_ledger_command
-def summary(store, run_id, top_errors, as_json):
-    """Show scored outcomes, observed telemetry, and excluded trials."""
-    s = summarize_run(store, run_id, top_errors=top_errors)
-    click.echo(canonical_json(asdict(s)) if as_json else format_summary_text(s))
+def diff(store, left_id, right_id, top_errors, as_json):
+    """Compare metrics and errors between two trajectories."""
+    d = diff_trajectories(store, left_id, right_id, top_errors=top_errors)
+    click.echo(canonical_json(asdict(d)) if as_json else format_trajectory_diff_text(d))
 
 
 @cli.command()
-@click.argument("base_run_id")
-@click.argument("cand_run_id")
-@click.option("--resamples", type=click.IntRange(min=1), default=2000)
-@click.option("--seed", type=int, default=42)
-@click.option("--top-errors", type=click.IntRange(min=0), default=8)
-@_ledger_command
-def diff(store, base_run_id, cand_run_id, resamples, seed, top_errors, as_json):
-    """Compare uniquely paired tasks with matching content digests."""
-    d = diff_runs(
-        store, base_run_id, cand_run_id, n_resamples=resamples, seed=seed, top_errors=top_errors
-    )
-    click.echo(canonical_json(asdict(d)) if as_json else format_diff_text(d))
-
-
-@cli.command()
-@click.argument("run_id")
+@click.argument("trajectory_ids", nargs=-1)
 @click.option("--failures", is_flag=True)
 @click.option("--outcome", type=click.Choice(list(Outcome)))
 @click.option("--exclude-partial", is_flag=True)
 @click.option("--limit", type=click.IntRange(min=0), default=20)
 @_ledger_command
-def triage(store, run_id, failures, outcome, exclude_partial, limit, as_json):
-    """Print compact trial cards and addresses for deeper inspection."""
-    cards = triage_run(
+def triage(store, trajectory_ids, failures, outcome, exclude_partial, limit, as_json):
+    """Print compact trajectory cards and addresses for deeper inspection."""
+    cards = triage_trajectories(
         store,
-        run_id,
+        trajectory_ids=trajectory_ids or None,
         failures_only=failures,
         outcome=outcome,
         include_partial=not exclude_partial,
@@ -366,7 +327,6 @@ def triage(store, run_id, failures, outcome, exclude_partial, limit, as_json):
 
 @cli.command("inspect")
 @click.argument("target")
-@click.option("--run", "run_id")
 @click.option("--turns", help="Inclusive M, M:N, :N, or M: turn range.")
 @click.option("--select", multiple=True, help="Field groups, comma-separated or repeated.")
 @click.option("--diff-prompt", is_flag=True)
@@ -380,15 +340,15 @@ def inspect_command(store, target, as_json, **options):
 
 
 @cli.command()
-@click.argument("run_id")
 @click.option("-q", "--query", required=True)
+@click.option("--trajectory", "trajectory_id")
 @click.option("--span-type", type=click.Choice(list(SpanType)))
 @click.option("--limit", type=click.IntRange(min=0), default=20)
 @click.option("--raw-fts", is_flag=True)
 @_ledger_command
-def search(store, run_id, query, as_json, **options):
+def search(store, query, as_json, **options):
     """Search indexed span text and return bounded evidence snippets."""
-    hits = search_run(store, run_id, query, **options)
+    hits = search_trajectories(store, query, **options)
     click.echo(
         canonical_json([asdict(h) for h in hits])
         if as_json
@@ -400,7 +360,7 @@ def search(store, run_id, query, as_json, **options):
 @click.argument("annotation_id", required=False)
 @click.option("--annotation")
 @click.option("--tag")
-@click.option("--run", "run_id")
+@click.option("--trajectory", "trajectory_id")
 @click.option("--max-chars", type=click.IntRange(min=1), default=16000)
 @click.option("--limit", type=click.IntRange(min=1), default=5)
 @_ledger_command
@@ -418,12 +378,11 @@ def attribution_pack_command(store, annotation_id, annotation, as_json, **option
 
 @cli.group()
 def annotate():
-    """Manage annotations on trial, turn, and span evidence."""
+    """Manage annotations on trajectory, turn, and span evidence."""
 
 
 @annotate.command("add")
-@click.option("--run", "run_id", required=True)
-@click.option("--trial", "trial_id", required=True)
+@click.option("--trajectory", "trajectory_id", required=True)
 @click.option("--span-uri")
 @click.option("--turn", "turn_idx", type=click.IntRange(min=0))
 @click.option("--field-path")
@@ -432,25 +391,24 @@ def annotate():
 @click.option("--note", required=True)
 @click.option("--author")
 @_ledger_command
-def annotate_add(store, run_id, trial_id, as_json, **options):
+def annotate_add(store, trajectory_id, as_json, **options):
     """Anchor a note and tags to the ledger."""
-    aid = store.add_annotation(run_id, trial_id, **options)
+    aid = store.add_annotation(trajectory_id, **options)
     click.echo(canonical_json(dict(annotation_id=aid)) if as_json else aid)
 
 
 @annotate.command("list")
-@click.option("--run", "run_id", required=True)
-@click.option("--trial", "trial_id")
+@click.option("--trajectory", "trajectory_id")
 @click.option("--tag")
 @_ledger_command
 def annotate_list(store, as_json, **filters):
-    """List notes matching the run, trial and exact tag."""
+    """List notes matching the optional trajectory and exact tag."""
     notes = annotations(store, **filters)
     click.echo(
         canonical_json(notes)
         if as_json
         else "\n".join(
-            f"{n['annotation_id']} {n['span_uri'] or n['trial_id']} {','.join(n['tags'])} {n['note'] or ''}"
+            f"{n['annotation_id']} {n['span_uri'] or n['trajectory_id']} {','.join(n['tags'])} {n['note'] or ''}"
             for n in notes
         )
     )
@@ -469,8 +427,7 @@ def annotate_delete(store, annotation_id, as_json):
 
 
 @cli.command("export-badcases")
-@click.argument("run_id")
-@click.option("--trial", "trial_ids", multiple=True)
+@click.option("--trajectory", "trajectory_ids", multiple=True)
 @click.option("--tag")
 @click.option(
     "--outcome",
@@ -482,9 +439,11 @@ def annotate_delete(store, annotation_id, as_json):
 @click.option("--format", "fmt", type=click.Choice(["json", "jsonl", "yaml"]), default="json")
 @click.option("--out", type=click.Path(dir_okay=False, path_type=Path))
 @_ledger_command
-def export_command(store, run_id, trial_ids, tag, outcomes, fmt, out, as_json):
+def export_command(store, trajectory_ids, tag, outcomes, fmt, out, as_json):
     """Export regression cases with pre-failure conversation snapshots."""
-    data = export_badcases(store, run_id, trial_ids=trial_ids or None, outcomes=outcomes, tag=tag)
+    data = export_badcases(
+        store, trajectory_ids=trajectory_ids or None, outcomes=outcomes, tag=tag
+    )
     text = serialize_badcases(data, "json" if as_json else fmt)
     if out:
         with click.open_file(out, "w", encoding="utf-8", atomic=True) as stream:

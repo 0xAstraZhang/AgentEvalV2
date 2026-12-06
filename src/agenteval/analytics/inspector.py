@@ -1,4 +1,4 @@
-"""Resolve a trace address and project paged raw fields for just those steps."""
+"""Resolve a trajectory address and project paged raw fields for just those steps."""
 
 from __future__ import annotations
 
@@ -76,7 +76,7 @@ _DEFAULT = {
     "llm_call": ("model", "http_status", "input_tokens", "output_tokens"),
     "tool_call": ("tool_name", "error_type", "is_error"),
     "retrieval": ("query", "source_id", "is_error"),
-    "subagent": ("agent_name", "child_trial_id", "is_error"),
+    "subagent": ("agent_name", "child_trajectory_id", "is_error"),
     "user_sim": ("persona_id", "should_terminate"),
     "guardrail": ("guardrail_name", "triggered", "action"),
 }
@@ -84,30 +84,15 @@ _DEFAULT = {
 
 @dataclass
 class InspectResult:
-    run_id: str
-    trial_id: str
+    trajectory_id: str
     spans: list
     grades: list
 
 
-def _resolve(store, target, run_id):
-    if target.startswith("eval://"):
-        address = parse_eval_uri(target)
-        if run_id is not None and address.run_id != run_id:
-            raise ValueError("Target URI and --run identify different runs")
-    else:
-        if run_id is None:
-            matches = list(
-                store.db.execute("SELECT run_id FROM trials WHERE trial_id=? LIMIT 2", (target,))
-            )
-            if len(matches) > 1:
-                raise ValueError(f"Trial {target!r} exists in multiple runs; specify --run")
-            if not matches:
-                raise KeyError(target)
-            run_id = matches[0][0]
-        address = ParsedUri(run_id, target)
+def _resolve(store, target):
+    address = parse_eval_uri(target) if target.startswith("eval://") else ParsedUri(target)
     if not store.db.execute(
-        "SELECT 1 FROM trials WHERE run_id=? AND trial_id=?", (address.run_id, address.trial_id)
+        "SELECT 1 FROM trajectories WHERE trajectory_id=?", (address.trajectory_id,)
     ).fetchone():
         raise KeyError(target)
     return address
@@ -175,11 +160,11 @@ def project_fields(store, fields, keys, offset, limit, budget=None):
 def preceding_llm(store, row, *, inclusive=False, prior_turn=False):
     op = "<=" if inclusive else "<"
     clause = "turn_idx < ?" if prior_turn else f"(turn_idx,seq_idx) {op} (?,?)"
-    args = [row["run_id"], row["trial_id"], row["turn_idx"]]
+    args = [row["trajectory_id"], row["turn_idx"]]
     if not prior_turn:
         args.append(row["seq_idx"])
     return store.db.execute(
-        f"""SELECT * FROM spans WHERE run_id=? AND trial_id=?
+        f"""SELECT * FROM spans WHERE trajectory_id=?
         AND span_type='llm_call' AND {clause} ORDER BY turn_idx DESC,seq_idx DESC LIMIT 1""",
         args,
     ).fetchone()
@@ -241,7 +226,6 @@ def inspect_target(
     store: AgentEvalStore,
     target: str,
     *,
-    run_id: str | None = None,
     turns: str | None = None,
     select: Sequence[str] = (),
     diff_prompt: bool = False,
@@ -250,13 +234,13 @@ def inspect_target(
 ) -> InspectResult:
     if offset < 0 or limit < 1:
         raise ValueError("offset must be non-negative and limit positive")
-    address = _resolve(store, target, run_id)
+    address = _resolve(store, target)
     if isinstance(select, str):
         select = [select]
     selected = {k.strip() for group in select for k in group.split(",") if k.strip()}
     if unknown := selected - _SELECT:
         raise ValueError("Unknown --select field: " + ", ".join(sorted(unknown)))
-    where, params = ["run_id=?", "trial_id=?"], [address.run_id, address.trial_id]
+    where, params = ["trajectory_id=?"], [address.trajectory_id]
     if address.turn_idx is not None:
         where.append("turn_idx=?")
         params.append(address.turn_idx)
@@ -293,11 +277,11 @@ def inspect_target(
     spans = [project_span(store, row, selected, offset, limit, diff=diff_prompt) for row in rows]
     grades = []
     if "judge" in selected:
-        for grade in store.list_grades(address.run_id, address.trial_id):
+        for grade in store.list_grades(address.trajectory_id):
             for k in ("dimensions", "evidence_span_uris"):
                 grade[k] = json.loads(grade.pop(k + "_json"))
             grades.append(grade)
-    return InspectResult(address.run_id, address.trial_id, spans, grades)
+    return InspectResult(address.trajectory_id, spans, grades)
 
 
 def render_value(value):

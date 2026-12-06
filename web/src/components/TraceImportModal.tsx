@@ -2,6 +2,7 @@ import { useRef, useState, type DragEvent, type FormEvent } from 'react'
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowLeftRight,
   ArrowRight,
   CheckCircle2,
   FileUp,
@@ -32,7 +33,6 @@ interface EntryLike {
   }
 }
 
-const TRACE_ID_RE = /^[A-Za-z0-9._-]+$/
 const FILE_PREVIEW_LIMIT = 8
 
 function fmtBytes(bytes: number): string {
@@ -127,13 +127,13 @@ function filterTraceFiles(candidates: IngestUploadFile[]): {
 export default function TraceImportModal({
   onClose,
   onImported,
-  onOpenRun,
-  onOpenTrial,
+  onOpenTrajectory,
+  onCompareTrajectories,
 }: {
   onClose: () => void
   onImported: (result: IngestResponse) => void
-  onOpenRun: (runId: string) => void
-  onOpenTrial: (runId: string, trialId: string) => void
+  onOpenTrajectory: (trajectoryId: string) => void
+  onCompareTrajectories: (leftId: string, rightId: string) => void
 }) {
   const { m } = useI18n()
   const [mode, setMode] = useState<ImportMode>('upload')
@@ -142,7 +142,6 @@ export default function TraceImportModal({
   const [dragging, setDragging] = useState(false)
   const [localPath, setLocalPath] = useState('')
   const [format, setFormat] = useState<IngestFormat>('auto')
-  const [runId, setRunId] = useState('')
   const [useDefaultRedaction, setUseDefaultRedaction] = useState(true)
   const [customPatternsText, setCustomPatternsText] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -152,14 +151,9 @@ export default function TraceImportModal({
   const fileInputRef = useRef<HTMLInputElement>(null)
   const folderInputRef = useRef<HTMLInputElement>(null)
 
-  const trimmedRunId = runId.trim()
-  const runIdInvalid = Boolean(trimmedRunId) && !TRACE_ID_RE.test(trimmedRunId)
   const totalBytes = files.reduce((sum, item) => sum + item.file.size, 0)
   const hasJsonl = files.some(item => item.relativePath.endsWith('.jsonl'))
-  const canSubmit =
-    !submitting &&
-    !runIdInvalid &&
-    (mode === 'upload' ? hasJsonl : Boolean(localPath.trim()))
+  const canSubmit = !submitting && (mode === 'upload' ? hasJsonl : Boolean(localPath.trim()))
 
   function applySelection(candidates: IngestUploadFile[]) {
     const { accepted, skipped } = filterTraceFiles(candidates)
@@ -239,14 +233,12 @@ export default function TraceImportModal({
           ? await api.ingestUpload({
               files,
               format,
-              run_id: trimmedRunId || null,
               redact_patterns: redactPatterns,
               use_default_redaction: useDefaultRedaction,
             })
           : await api.ingestPath({
               path: localPath.trim(),
               format,
-              run_id: trimmedRunId || null,
               redact_patterns: redactPatterns,
               use_default_redaction: useDefaultRedaction,
             })
@@ -259,14 +251,13 @@ export default function TraceImportModal({
     }
   }
 
-  const primaryRun = result?.run_ids[0] ?? null
-  const singleTrial =
-    result && result.imported_trials.length === 1 ? result.imported_trials[0] : null
+  const importedIds = result?.trajectory_ids ?? []
+  const primaryTrajectory = importedIds[0] ?? null
   const resultTone = !result
     ? 'ok'
     : result.records === 0 && result.diagnostics > 0
       ? 'error'
-      : result.diagnostics > 0 || result.partial_trials > 0
+      : result.diagnostics > 0 || result.partial_trajectories > 0
         ? 'warn'
         : 'ok'
 
@@ -311,8 +302,8 @@ export default function TraceImportModal({
               <dd className="tabular">{num(result.records, 0)}</dd>
             </div>
             <div>
-              <dt>{m.importModal.statTrials}</dt>
-              <dd className="tabular">{num(result.trials, 0)}</dd>
+              <dt>{m.importModal.statTrajectories}</dt>
+              <dd className="tabular">{num(result.trajectories, 0)}</dd>
             </div>
             <div>
               <dt>{m.importModal.statSpans}</dt>
@@ -320,8 +311,8 @@ export default function TraceImportModal({
             </div>
             <div>
               <dt>{m.importModal.statPartial}</dt>
-              <dd className={'tabular ' + (result.partial_trials > 0 ? 'warn-text' : '')}>
-                {num(result.partial_trials, 0)}
+              <dd className={'tabular ' + (result.partial_trajectories > 0 ? 'warn-text' : '')}>
+                {num(result.partial_trajectories, 0)}
               </dd>
             </div>
             <div>
@@ -332,16 +323,16 @@ export default function TraceImportModal({
             </div>
           </dl>
 
-          {result.run_ids.length > 0 && (
+          {importedIds.length > 0 && (
             <div className="field-section">
-              <h3>{m.importModal.importedRuns}</h3>
+              <h3>{m.importModal.importedTrajectories}</h3>
               <div className="import-run-chips">
-                {result.run_ids.map(id => (
+                {importedIds.map(id => (
                   <button
                     key={id}
                     type="button"
                     className="compact mono"
-                    onClick={() => onOpenRun(id)}
+                    onClick={() => onOpenTrajectory(id)}
                   >
                     <span>{id}</span>
                     <ArrowRight size={13} />
@@ -375,22 +366,23 @@ export default function TraceImportModal({
           )}
 
           <div className="form-actions import-result-actions">
-            {primaryRun && (
+            {primaryTrajectory && (
               <button
                 type="button"
                 className="primary"
-                onClick={() => onOpenRun(primaryRun)}
+                onClick={() => onOpenTrajectory(primaryTrajectory)}
               >
-                <span>{m.importModal.openRun(primaryRun)}</span>
+                <span>{m.importModal.openTrajectory(primaryTrajectory)}</span>
                 <ArrowRight size={14} />
               </button>
             )}
-            {singleTrial && (
+            {importedIds.length >= 2 && (
               <button
                 type="button"
-                onClick={() => onOpenTrial(singleTrial.run_id, singleTrial.trial_id)}
+                onClick={() => onCompareTrajectories(importedIds[0], importedIds[1])}
               >
-                <span>{m.importModal.openTrial(singleTrial.trial_id)}</span>
+                <ArrowLeftRight size={14} />
+                <span>{m.importModal.compareFirstTwo}</span>
               </button>
             )}
             <button type="button" onClick={resetForAnother}>
@@ -552,32 +544,17 @@ export default function TraceImportModal({
             </div>
           )}
 
-          <div className="form-row">
-            <Field label={m.importModal.formatLabel}>
-              <select
-                value={format}
-                disabled={submitting}
-                onChange={e => setFormat(e.target.value as IngestFormat)}
-              >
-                <option value="auto">{m.importModal.formatAuto}</option>
-                <option value="utp">{m.importModal.formatUtp}</option>
-                <option value="virgo">{m.importModal.formatVirgo}</option>
-              </select>
-            </Field>
-
-            <Field label={m.importModal.runIdLabel}>
-              <input
-                type="text"
-                className="mono"
-                placeholder={m.importModal.runIdPlaceholder}
-                value={runId}
-                disabled={submitting}
-                aria-invalid={runIdInvalid}
-                onChange={e => setRunId(e.target.value)}
-              />
-            </Field>
-          </div>
-          {runIdInvalid && <p className="error-text import-field-error">{m.importModal.invalidRunId}</p>}
+          <Field label={m.importModal.formatLabel}>
+            <select
+              value={format}
+              disabled={submitting}
+              onChange={e => setFormat(e.target.value as IngestFormat)}
+            >
+              <option value="auto">{m.importModal.formatAuto}</option>
+              <option value="utp">{m.importModal.formatUtp}</option>
+              <option value="virgo">{m.importModal.formatVirgo}</option>
+            </select>
+          </Field>
 
           <details className="import-advanced">
             <summary>{m.importModal.advancedToggle}</summary>

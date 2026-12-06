@@ -1,4 +1,4 @@
-"""Universal Trace Protocol v1 wire types and addressing."""
+"""Universal Trace Protocol v2 single-layer trajectory wire types and addressing."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 _ID = r"[A-Za-z0-9._-]+"
 _URI = re.compile(
-    rf"eval://(?P<run_id>{_ID})/(?P<trial_id>{_ID})"
+    rf"eval://(?P<trajectory_id>{_ID})"
     rf"(?:/turn/(?P<turn_idx>[0-9]+)(?:/span/(?P<span_id>{_ID}))?)?"
 )
 TraceId = Annotated[str, Field(pattern=rf"^{_ID}$")]
@@ -23,8 +23,7 @@ NonNegativeFloat = Annotated[float, Field(ge=0)]
 
 @dataclass(frozen=True)
 class ParsedUri:
-    run_id: str
-    trial_id: str
+    trajectory_id: str
     turn_idx: int | None = None
     span_id: str | None = None
 
@@ -33,8 +32,8 @@ def parse_eval_uri(uri: str) -> ParsedUri:
     match = _URI.fullmatch(uri) if isinstance(uri, str) else None
     if match is None:
         raise ValueError("Invalid eval URI")
-    run, trial, turn, span = match.groups()
-    return ParsedUri(run, trial, int(turn) if turn is not None else None, span)
+    trajectory_id, turn, span = match.groups()
+    return ParsedUri(trajectory_id, int(turn) if turn is not None else None, span)
 
 
 def _checked_id(value: str) -> str:
@@ -43,18 +42,18 @@ def _checked_id(value: str) -> str:
     return value
 
 
-def format_trial_uri(run_id: str, trial_id: str) -> str:
-    return f"eval://{_checked_id(run_id)}/{_checked_id(trial_id)}"
+def format_trajectory_uri(trajectory_id: str) -> str:
+    return f"eval://{_checked_id(trajectory_id)}"
 
 
-def format_turn_uri(run_id: str, trial_id: str, turn_idx: int) -> str:
+def format_turn_uri(trajectory_id: str, turn_idx: int) -> str:
     if type(turn_idx) is not int or turn_idx < 0:
         raise ValueError("turn_idx must be a non-negative integer")
-    return f"{format_trial_uri(run_id, trial_id)}/turn/{turn_idx}"
+    return f"{format_trajectory_uri(trajectory_id)}/turn/{turn_idx}"
 
 
-def format_span_uri(run_id: str, trial_id: str, turn_idx: int, span_id: str) -> str:
-    return f"{format_turn_uri(run_id, trial_id, turn_idx)}/span/{_checked_id(span_id)}"
+def format_span_uri(trajectory_id: str, turn_idx: int, span_id: str) -> str:
+    return f"{format_turn_uri(trajectory_id, turn_idx)}/span/{_checked_id(span_id)}"
 
 
 class Outcome(StrEnum):
@@ -144,7 +143,7 @@ class RetrievalPayload(_Payload):
 
 class SubagentPayload(_Payload):
     agent_name: str
-    child_trial_id: TraceId | None = None
+    child_trajectory_id: TraceId | None = None
     task_summary: str | None = None
     result_summary: str | None = None
     is_error: bool | None = None
@@ -180,26 +179,17 @@ _PAYLOADS: dict[SpanType, type[_Payload]] = {
 
 class _Record(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
-    schema_version: Literal["utp/1.0"] = "utp/1.0"
+    schema_version: Literal["utp/2.0"] = "utp/2.0"
 
 
-class RunMetaRecord(_Record):
-    record_type: Literal["run_meta"] = "run_meta"
-    run_id: TraceId
-    created_at: str | None = None
-    sut_name: str | None = None
-    sut_version: str | None = None
-    git_commit: str | None = None
-    redaction_applied: bool = False
-    metadata: dict[str, Any] = Field(default_factory=dict)
-
-
-class TrialStartRecord(_Record):
-    record_type: Literal["trial_start"] = "trial_start"
-    run_id: TraceId
-    trial_id: TraceId
-    task_id: str
+class TrajectoryStartRecord(_Record):
+    record_type: Literal["trajectory_start"] = "trajectory_start"
+    trajectory_id: TraceId
+    title: str | None = None
+    task_id: str | None = None
     task_digest: str | None = None
+    source_format: str | None = None
+    sut_name: str | None = None
     started_at: str | None = None
     input_payload: Any = None
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -215,8 +205,7 @@ class BlobRecord(_Record):
 
 class SpanRecord(_Record):
     record_type: Literal["span"] = "span"
-    run_id: TraceId
-    trial_id: TraceId
+    trajectory_id: TraceId
     turn_idx: NonNegativeInt
     span_id: TraceId
     parent_span_id: TraceId | None = None
@@ -238,13 +227,12 @@ class SpanRecord(_Record):
 
     @property
     def uri(self) -> str:
-        return format_span_uri(self.run_id, self.trial_id, self.turn_idx, self.span_id)
+        return format_span_uri(self.trajectory_id, self.turn_idx, self.span_id)
 
 
-class TrialEndRecord(_Record):
-    record_type: Literal["trial_end"] = "trial_end"
-    run_id: TraceId
-    trial_id: TraceId
+class TrajectoryEndRecord(_Record):
+    record_type: Literal["trajectory_end"] = "trajectory_end"
+    trajectory_id: TraceId
     ended_at: str | None = None
     duration_ms: NonNegativeFloat | None = None
     outcome: Outcome = Field(strict=False)
@@ -274,8 +262,7 @@ class JudgeAccounting(_Payload):
 class GradeRecord(_Record):
     record_type: Literal["grade"] = "grade"
     grade_id: str
-    run_id: TraceId
-    trial_id: TraceId
+    trajectory_id: TraceId
     grader_name: str
     grader_type: Literal["deterministic", "llm_judge"]
     passed: bool | None = None
@@ -287,7 +274,7 @@ class GradeRecord(_Record):
 
 
 UtpRecord = Annotated[
-    RunMetaRecord | TrialStartRecord | BlobRecord | SpanRecord | TrialEndRecord | GradeRecord,
+    TrajectoryStartRecord | BlobRecord | SpanRecord | TrajectoryEndRecord | GradeRecord,
     Field(discriminator="record_type"),
 ]
 _RECORD = TypeAdapter(UtpRecord)

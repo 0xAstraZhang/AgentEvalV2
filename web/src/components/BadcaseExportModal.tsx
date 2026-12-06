@@ -6,12 +6,10 @@ import { CopyButton, Field, Modal, Notice, useLoad } from './shared'
 import { useI18n } from '../i18n'
 
 export default function BadcaseExportModal({
-  run,
-  trials,
+  trajectoryIds,
   close,
 }: {
-  run: string
-  trials: string[]
+  trajectoryIds: string[]
   close: () => void
 }) {
   const { m } = useI18n()
@@ -40,10 +38,9 @@ export default function BadcaseExportModal({
         onSubmit={e => {
           e.preventDefault()
           setBody({
-            run_id: run,
-            trial_ids: trials,
+            trajectory_ids: trajectoryIds,
             format,
-            max_turn_by_trial: Object.fromEntries(cutoffs),
+            max_turn_by_trajectory: Object.fromEntries(cutoffs),
           })
         }}
       >
@@ -66,7 +63,7 @@ export default function BadcaseExportModal({
         <div className="field-section">
           <h3>{m.badcase.cutoffTitle}</h3>
           <div className="form-row">
-            {trials.map(t => (
+            {trajectoryIds.map(t => (
               <Field key={t} label={t}>
                 <input
                   type="number"

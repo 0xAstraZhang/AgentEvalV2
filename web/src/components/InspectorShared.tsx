@@ -81,17 +81,20 @@ export function extractRawCommand(parsed: Json, rawText: string | null): string 
   return null
 }
 
+function formatJsonObject(raw: string | null, complete: boolean): string | null {
+  if (raw === null || !complete) return null
+  try {
+    const value: Json = JSON.parse(raw)
+    if (value !== null && typeof value === 'object') return JSON.stringify(value, null, 2)
+  } catch {
+    /* Plain text is valid tool I/O. */
+  }
+  return null
+}
+
 export function formatText(raw: string | null, complete: boolean): string {
   if (raw === null) return '-'
-  if (complete) {
-    try {
-      const value: Json = JSON.parse(raw)
-      if (value !== null && typeof value === 'object') return JSON.stringify(value, null, 2)
-    } catch {
-      /* Plain text is valid tool I/O. */
-    }
-  }
-  return raw
+  return formatJsonObject(raw, complete) ?? raw
 }
 
 export function MarkdownBlock({ text, className = '' }: { text: string; className?: string }) {
@@ -176,46 +179,65 @@ export function FieldBlock({
   allowPreview?: boolean
 }) {
   const { m } = useI18n()
-  const [mode, setMode] = useState<'raw' | 'rendered'>('raw')
+  const [mode, setMode] = useState<'rendered' | 'raw'>(() =>
+    allowPreview && formatJsonObject(initial.text, !initial.truncated) !== null
+      ? 'rendered'
+      : 'raw',
+  )
   return (
     <PagedText initial={initial} read={read}>
-      {(text, complete) => (
-        <div className="field-section">
-          <div className="field-section-head">
-            <h4>{title}</h4>
-            <div className="field-head-actions">
-              {allowPreview && text !== null && (
-                <div className="segmented mini-segmented" role="group" aria-label={m.inspector.contentViewAria}>
-                  <button
-                    type="button"
-                    aria-pressed={mode === 'raw'}
-                    onClick={() => setMode('raw')}
+      {(text, complete) => {
+        const formattedJson = text !== null ? formatJsonObject(text, complete) : null
+        return (
+          <div className="field-section">
+            <div className="field-section-head">
+              <h4>{title}</h4>
+              <div className="field-head-actions">
+                {allowPreview && text !== null && (
+                  <div
+                    className="segmented mini-segmented"
+                    role="group"
+                    aria-label={m.inspector.contentViewAria}
                   >
-                    {m.inspector.contentViews.raw}
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={mode === 'rendered'}
-                    onClick={() => setMode('rendered')}
-                  >
-                    {m.inspector.contentViews.rendered}
-                  </button>
-                </div>
-              )}
-              {text !== null && (
-                <CopyButton value={text} label={complete ? m.common.copy : m.common.copyLoaded} />
-              )}
+                    <button
+                      type="button"
+                      aria-pressed={mode === 'rendered'}
+                      onClick={() => setMode('rendered')}
+                    >
+                      {m.inspector.contentViews.rendered}
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={mode === 'raw'}
+                      onClick={() => setMode('raw')}
+                    >
+                      {m.inspector.contentViews.raw}
+                    </button>
+                  </div>
+                )}
+                {text !== null && (
+                  <CopyButton value={text} label={complete ? m.common.copy : m.common.copyLoaded} />
+                )}
+              </div>
             </div>
+            {allowPreview ? (
+              mode === 'rendered' && text !== null ? (
+                formattedJson !== null ? (
+                  <pre className="code-block">{formattedJson}</pre>
+                ) : (
+                  <div className="rendered-box">
+                    <MarkdownBlock text={text} />
+                  </div>
+                )
+              ) : (
+                <pre className="code-block">{text ?? '-'}</pre>
+              )
+            ) : (
+              <pre className="code-block">{formatText(text, complete)}</pre>
+            )}
           </div>
-          {allowPreview && mode === 'rendered' && text !== null ? (
-            <div className="rendered-box">
-              <MarkdownBlock text={text} />
-            </div>
-          ) : (
-            <pre className="code-block">{formatText(text, complete)}</pre>
-          )}
-        </div>
-      )}
+        )
+      }}
     </PagedText>
   )
 }

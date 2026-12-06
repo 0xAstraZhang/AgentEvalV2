@@ -502,6 +502,25 @@ def test_waterfall_timing_prompts_and_evidence(client):
     assert [s["rel_start_ms"] for s in (first, llm, tool)] == [10, 70, 150]
     assert [s["prompt_changed"] for s in (first, llm, tool)] == [False, True, False]
     assert llm["ttft_ms"] == 5 and llm["generation_ms"] == 75 and tool["generation_ms"] is None
+    assert llm["preview"] == dict(
+        input=None,
+        output=None,
+        reasoning="checked",
+        text="found",
+        error=None,
+        tool_calls=[],
+        input_messages=[],
+        has_more_text=False,
+    )
+    assert tool["preview"]["input"] == '{"query":"needle"}'
+    assert tool["preview"]["output"].startswith("報告🙂")
+    assert tool["preview"]["error"] == "lookup raised MissingPolicy"
+    doc_span, sub_span, user_span, guard_span = data["turns"][2]["spans"]
+    assert doc_span["preview"]["input"] == "manual: policies"
+    assert doc_span["preview"]["output"].startswith("1 docs · 報告🙂")
+    assert sub_span["preview"]["input"] == "reviewer"
+    assert user_span["preview"]["text"] == "thanks"
+    assert guard_span["preview"]["input"] == "filter · output · warn · triggered"
     assert (
         tool["parent_span_id"] == "act"
         and tool["annotation_ids"] == ["pin"]
@@ -646,6 +665,11 @@ def test_large_offloaded_schema_history_and_envelope(client, ledger, monkeypatch
             ],
         )
     monkeypatch.setattr(BlobStore, "get_text", lambda *_: pytest.fail("whole offloaded field read"))
+    wf_large = fetch(client, RUN + "/trials/b-large/waterfall")
+    large_preview = wf_large["turns"][0]["spans"][0]["preview"]
+    assert large_preview["text"].startswith("報告🙂") and large_preview["has_more_text"] is True
+    assert large_preview["input_messages"] and large_preview["input_messages"][0].startswith("報告🙂")
+    assert large_preview["error"].startswith("報告🙂")
     uri = "eval://base/b-large/turn/0/span/a"
     data = fetch(client, "/api/spans/detail", uri=uri, limit=64)
     schema, messages = data["tools_schema"], data["messages"]

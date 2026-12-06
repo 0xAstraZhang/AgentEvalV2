@@ -1,11 +1,15 @@
 import { useMemo, useRef, useState } from 'react'
 import {
+  AlertCircle,
   ArrowLeft,
   Clock3,
+  Cpu,
   Download,
   GitBranch,
   Layers3,
   MessageSquare,
+  PanelRightClose,
+  PanelRightOpen,
   Repeat2,
   Scale,
   Wrench,
@@ -13,13 +17,30 @@ import {
 } from 'lucide-react'
 import { api } from '../api/client'
 import type { Annotation, Calibration, Waterfall } from '../api/types'
-import { CopyButton, ms, Notice, num, OutcomeBadge, useLoad } from './shared'
+import {
+  CopyButton,
+  fmtCompactNum,
+  fmtDuration,
+  ms,
+  Notice,
+  num,
+  OutcomeBadge,
+  pct,
+  useLoad,
+} from './shared'
 import { useI18n } from '../i18n'
 import AnnotationPanel, { NoteEditorModal, type NoteDraft } from './AnnotationPanel'
 import BadcaseExportModal from './BadcaseExportModal'
+import ConversationView from './ConversationView'
 import FourDimInspector from './FourDimInspector'
 import JudgePanel from './JudgePanel'
-import WaterfallTimeline, { hasError, type Jump } from './WaterfallTimeline'
+import TrajectoryStream from './TrajectoryStream'
+import {
+  buildTrajectoryModel,
+  hasError,
+  type Jump,
+  type TrajectoryItem,
+} from './trajectoryModel'
 
 interface Props {
   run: string
@@ -27,7 +48,7 @@ interface Props {
   initialUri: string | null
   backView: 'dashboard' | 'diff'
   back: () => void
-  onSelect: (uri: string) => void
+  onSelect: (uri: string | null) => void
   onMutation: () => void
 }
 
@@ -72,10 +93,15 @@ function Reader({
   const [notes, setNotes] = useState(data.annotations)
   const [draft, setDraft] = useState<NoteDraft | null>(null)
   const [exporting, setExporting] = useState(false)
+  const [view, setView] = useState<'trajectory' | 'conversation'>('trajectory')
+  const [inspectorOpen, setInspectorOpen] = useState(Boolean(initialUri))
+  const [selectedItemId, setSelectedItemId] = useState<string | null>(initialUri)
   const workspaceRef = useRef<HTMLDivElement>(null)
 
   const spans = useMemo(() => data.turns.flatMap(t => t.spans), [data.turns])
+  const model = useMemo(() => buildTrajectoryModel(data, notes), [data, notes])
   const [requested, setRequested] = useState<Jump | null>(null)
+
   const match = spans.find(s => s.uri === initialUri)
   const active = match ?? spans.find(hasError) ?? spans[0]
   const routeJump = useMemo(
@@ -90,6 +116,9 @@ function Reader({
       onSelect(uris[0])
       return
     }
+    setView('trajectory')
+    setInspectorOpen(true)
+    setSelectedItemId(found[0])
     setRequested(old => ({ uris: found, sequence: (old?.sequence ?? 0) + 1 }))
     onSelect(found[0])
     if (scrollToWorkspace && workspaceRef.current) {
@@ -97,6 +126,36 @@ function Reader({
       if (rect.top < 56 || rect.top > window.innerHeight * 0.6) {
         workspaceRef.current.scrollIntoView({ block: 'start', behavior: 'smooth' })
       }
+    }
+  }
+
+  function handleSelectItem(item: TrajectoryItem) {
+    setSelectedItemId(item.id)
+    if (item.spanUri) {
+      setInspectorOpen(true)
+      onSelect(item.spanUri)
+    }
+  }
+
+  function handleInspectFromConversation(uri: string) {
+    setSelectedItemId(uri)
+    setInspectorOpen(true)
+    onSelect(uri)
+  }
+
+  function closeInspector() {
+    setInspectorOpen(false)
+    setSelectedItemId(null)
+    onSelect(null)
+  }
+
+  function toggleInspector() {
+    if (inspectorOpen) {
+      closeInspector()
+    } else if (active) {
+      setInspectorOpen(true)
+      setSelectedItemId(active.uri)
+      onSelect(active.uri)
     }
   }
 
@@ -124,6 +183,20 @@ function Reader({
     Boolean(q.slowest_tool) ||
     q.spin_loops.length > 0 ||
     q.context_jumps.length > 0
+  const showInspector = inspectorOpen && Boolean(active)
+
+  const tokenTitle =
+    t.total_tokens !== null
+      ? [
+          `${m.inspector.tokenInput}: ${num(t.total_input_tokens)}`,
+          `${m.inspector.tokenOutput}: ${num(t.total_output_tokens)}`,
+          t.total_reasoning_tokens !== null
+            ? `${m.inspector.tokenReasoning}: ${num(t.total_reasoning_tokens)}`
+            : null,
+        ]
+          .filter(Boolean)
+          .join(' · ')
+      : undefined
 
   return (
     <>
@@ -145,6 +218,9 @@ function Reader({
             <OutcomeBadge value={t.outcome} />
             {t.partial && <span className="partial-flag">{m.common.partial}</span>}
           </div>
+          {t.task_id && t.task_id !== trial && (
+            <p className="reader-task-subtitle">{t.task_id}</p>
+          )}
           <div className="meta-line">
             <code className="mono">{trialUri}</code>
             <CopyButton value={trialUri} label={m.common.copyUri} />
@@ -154,15 +230,31 @@ function Reader({
 
       <div className="reader-summary-bar">
         <div className="reader-facts">
-          <span>
+          <span title={m.common.turnsAndSpans(t.turn_count, t.span_count)}>
             <Layers3 size={14} className="muted" />
-            {m.common.turnsAndSpans(t.turn_count, t.span_count)}
+            {model.userTurnCount > 0
+              ? m.trajectory.turnsAndSteps(model.userTurnCount, model.stepCount)
+              : m.common.turnsAndSpans(t.turn_count, t.span_count)}
           </span>
-          <span>
+          <span title={ms(t.duration_ms)}>
             <Clock3 size={14} className="muted" />
-            {ms(t.duration_ms)}
+            {fmtDuration(t.duration_ms)}
           </span>
-          {t.total_tokens !== null && <span>{m.common.tokensValue(num(t.total_tokens))}</span>}
+          {t.total_tokens !== null && (
+            <span title={tokenTitle}>
+              <Cpu size={14} className="muted" />
+              {m.common.tokensValue(fmtCompactNum(t.total_tokens))}
+            </span>
+          )}
+          {t.cache_hit_rate !== null && (
+            <span>{m.trajectory.cacheHitSummary(pct(t.cache_hit_rate))}</span>
+          )}
+          {model.errorCount > 0 && (
+            <span className="reader-fact-err">
+              <AlertCircle size={14} />
+              {m.trajectory.errorsOnly(model.errorCount)}
+            </span>
+          )}
         </div>
 
         <div className="reader-anchors">
@@ -200,7 +292,7 @@ function Reader({
               onClick={() => select([q.slowest_llm!.uri])}
             >
               <Clock3 size={13} />
-              {m.reader.slowestLlm(ms(q.slowest_llm.duration_ms))}
+              {m.reader.slowestLlm(fmtDuration(q.slowest_llm.duration_ms))}
             </button>
           )}
           {q.slowest_tool && (
@@ -210,7 +302,7 @@ function Reader({
               onClick={() => select([q.slowest_tool!.uri])}
             >
               <Wrench size={13} />
-              {m.reader.slowestTool(ms(q.slowest_tool.duration_ms))}
+              {m.reader.slowestTool(fmtDuration(q.slowest_tool.duration_ms))}
             </button>
           )}
           {q.spin_loops.map((l, i) => (
@@ -246,20 +338,80 @@ function Reader({
         </div>
       )}
 
-      <div className="reader-workspace" ref={workspaceRef} style={{ scrollMarginTop: 72 }}>
-        <WaterfallTimeline
-          data={data}
-          active={active?.uri ?? null}
-          notes={notes}
-          jump={jump}
-          select={uri => select([uri])}
-        />
-        {active ? (
-          <FourDimInspector key={active.uri} span={active} annotate={setDraft} />
-        ) : (
-          <section className="sheet empty-state">
-            <span>{m.reader.emptyInspector}</span>
-          </section>
+      <div
+        className={'reader-stage ' + (showInspector ? 'with-inspector' : '')}
+        ref={workspaceRef}
+        style={{ scrollMarginTop: 72 }}
+      >
+        <section className="sheet traj-sheet" aria-label={m.trajectory.sheetAria}>
+          <div className="reader-mode-bar">
+            <div className="underline-tabs reader-mode-tabs" role="tablist" aria-label={m.trajectory.viewModeAria}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={view === 'trajectory'}
+                onClick={() => setView('trajectory')}
+              >
+                {m.trajectory.tabTrajectory}
+                <span className="count-text tabular">{model.stepCount}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={view === 'conversation'}
+                onClick={() => setView('conversation')}
+              >
+                {m.trajectory.tabConversation}
+                {model.userTurnCount > 0 && (
+                  <span className="count-text tabular">{model.userTurnCount}</span>
+                )}
+              </button>
+            </div>
+
+            {active && (
+              <button
+                type="button"
+                className={'compact quiet inspector-toggle-btn ' + (showInspector ? 'is-open' : '')}
+                aria-pressed={showInspector}
+                onClick={toggleInspector}
+              >
+                {showInspector ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
+                <span>
+                  {showInspector ? m.trajectory.hideInspector : m.trajectory.openInspector}
+                </span>
+              </button>
+            )}
+          </div>
+
+          {view === 'trajectory' ? (
+            <TrajectoryStream
+              model={model}
+              totalDurationMs={data.timeline.total_duration_ms}
+              activeItemId={showInspector ? selectedItemId : null}
+              activeSpanUri={showInspector ? active?.uri ?? null : null}
+              notes={notes}
+              jump={jump}
+              inspectorOpen={showInspector}
+              onSelect={handleSelectItem}
+              onCloseInspector={closeInspector}
+            />
+          ) : (
+            <ConversationView
+              data={data}
+              model={model}
+              activeSpanUri={showInspector ? active?.uri ?? null : null}
+              onInspectSpan={handleInspectFromConversation}
+            />
+          )}
+        </section>
+
+        {showInspector && active && (
+          <FourDimInspector
+            key={active.uri}
+            span={active}
+            annotate={setDraft}
+            onClose={closeInspector}
+          />
         )}
       </div>
 

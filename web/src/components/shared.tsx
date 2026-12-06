@@ -12,6 +12,27 @@ export const pct = (v: number | null) => (v === null ? '-' : num(v * 100, 1) + '
 
 export const ms = (v: number | null) => (v === null ? '-' : num(v) + ' ms')
 
+export const fmtDuration = (v: number | null) => {
+  if (v === null) return '-'
+  if (v < 1000) return `${Math.round(v)} ms`
+  const sec = v / 1000
+  if (sec < 60) return `${sec >= 10 ? sec.toFixed(1) : sec.toFixed(2)} s`
+  const mins = Math.floor(sec / 60)
+  const rem = Math.round(sec % 60)
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`
+}
+
+export const fmtCompactNum = (v: number | null) => {
+  if (v === null) return '-'
+  const abs = Math.abs(v)
+  if (abs >= 1_000_000) return (v / 1_000_000).toFixed(2).replace(/\.?0+$/, '') + 'M'
+  if (abs >= 1_000) return (v / 1_000).toFixed(1).replace(/\.0$/, '') + 'K'
+  return num(v, 0)
+}
+
+export const singleLine = (s: string | null | undefined) =>
+  s ? s.replace(/\s+/g, ' ').trim() : ''
+
 export const usd = (v: number | null) => (v === null ? '-' : '$' + num(v, 6))
 
 export const printable = (v: Json) =>

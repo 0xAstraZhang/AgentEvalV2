@@ -495,6 +495,15 @@ def test_virgo_workspace_cli_ingest_metrics_redaction_and_ui_api(tmp_path):
         "/api/runs/zhangyu-test-ws/trials/20261206-162054_oksession1/waterfall"
     ).json()
     assert len(wf["turns"]) == 2
+    t0_llm, t0_tool = wf["turns"][0]["spans"]
+    (t1_llm,) = wf["turns"][1]["spans"]
+    assert t0_llm["preview"]["input_messages"] == [f"check secret {MASK}"]
+    assert t0_llm["preview"]["reasoning"] == "Need to run bash"
+    assert t0_llm["preview"]["tool_calls"] == ["bash"]
+    assert t0_tool["preview"]["input"] == '{"command":"echo hi"}'
+    assert t0_tool["preview"]["output"] == "hi"
+    assert t1_llm["preview"]["input_messages"] == []
+    assert t1_llm["preview"]["text"] == "All done."
     detail = client.get(
         "/api/spans/detail",
         params={"uri": "eval://zhangyu-test-ws/20261206-162054_oksession1/turn/0/span/att1"},

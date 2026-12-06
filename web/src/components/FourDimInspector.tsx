@@ -1,6 +1,6 @@
 import { useRef, useState, type ReactNode } from 'react'
 import Markdown from 'react-markdown'
-import { Plus, TriangleAlert } from 'lucide-react'
+import { Plus, TriangleAlert, X } from 'lucide-react'
 import { api } from '../api/client'
 import type {
   BlobPage,
@@ -16,6 +16,7 @@ import {
   CopyButton,
   errorText,
   Facts,
+  fmtDuration,
   ms,
   Notice,
   num,
@@ -310,11 +311,13 @@ function MessageCard({
         </button>
       </div>
 
-      <pre className="message-body" ref={ref}>
-        {expanded || content.length <= 600 ? content : content.slice(0, 600) + '...'}
-      </pre>
+      {(msg.content !== null || (thinking === null && msg.tool_calls === null)) && (
+        <pre className="message-body" ref={ref}>
+          {expanded || content.length <= 600 ? content : content.slice(0, 600) + '...'}
+        </pre>
+      )}
 
-      {content.length > 600 && (
+      {msg.content !== null && content.length > 600 && (
         <div>
           <button type="button" className="compact quiet" onClick={() => setExpanded(!expanded)}>
             {expanded ? m.inspector.collapseMessage : m.inspector.expandMessage}
@@ -329,14 +332,14 @@ function MessageCard({
       )}
 
       {thinking !== null && (
-        <details className="message-details">
+        <details className="message-details thinking-details" open={response}>
           <summary>{m.inspector.thinkingReasoning}</summary>
           <pre className="code-block">{printable(thinking)}</pre>
         </details>
       )}
 
       {msg.tool_calls !== null && (
-        <details className="message-details">
+        <details className="message-details" open={response && msg.content === null}>
           <summary>{m.inspector.toolCalls}</summary>
           {(Array.isArray(msg.tool_calls) ? msg.tool_calls : [msg.tool_calls]).map((call, i) => (
             <pre className="code-block" key={i}>
@@ -355,39 +358,65 @@ function Messages({ d, annotate }: { d: SpanDetail; annotate: Annotate }) {
   const { m } = useI18n()
   const history = d.messages
   const response = d.response_message
+  const hasResponse =
+    response.content !== null ||
+    response.reasoning_content !== null ||
+    response.tool_calls !== null ||
+    response.raw_blob_ref !== null
 
   return (
     <div className="message-stream">
-      <h3>
-        {m.inspector.messageHistory} <span className="count-text">{history.total_count}</span>
-      </h3>
-
-      {history.items.map((mItem, i) => (
+      {hasResponse && (
         <MessageCard
-          key={i}
-          msg={mItem}
-          path={'messages[' + i + ']'}
+          msg={response}
+          path="response_message"
           uri={d.meta.uri}
           annotate={annotate}
         />
-      ))}
-
-      {!history.total_count && <p className="muted">{m.inspector.noHistoryItems}</p>}
-
-      {history.truncated && (
-        <div className="callout info-callout">
-          <div>
-            <span>{m.inspector.historyTruncated}</span>
-            {history.raw_blob_ref && (
-              <div style={{ marginTop: 8 }}>
-                <RawBlob blobRef={history.raw_blob_ref} />
-              </div>
-            )}
-          </div>
-        </div>
       )}
 
-      <MessageCard msg={response} path="response_message" uri={d.meta.uri} annotate={annotate} />
+      <details className="history-accordion" open={!hasResponse}>
+        <summary>
+          <span>{m.inspector.messageHistory}</span>
+          <span className="count-text">{history.total_count}</span>
+        </summary>
+
+        <div className="history-accordion-body">
+          {history.items.map((mItem, i) => (
+            <MessageCard
+              key={i}
+              msg={mItem}
+              path={'messages[' + i + ']'}
+              uri={d.meta.uri}
+              annotate={annotate}
+            />
+          ))}
+
+          {!history.total_count && <p className="muted">{m.inspector.noHistoryItems}</p>}
+
+          {history.truncated && (
+            <div className="callout info-callout">
+              <div>
+                <span>{m.inspector.historyTruncated}</span>
+                {history.raw_blob_ref && (
+                  <div style={{ marginTop: 8 }}>
+                    <RawBlob blobRef={history.raw_blob_ref} />
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </details>
+
+      {!hasResponse && (
+        <MessageCard
+          msg={response}
+          path="response_message"
+          uri={d.meta.uri}
+          annotate={annotate}
+        />
+      )}
     </div>
   )
 }
@@ -621,33 +650,41 @@ function NetworkUsage({ d }: { d: SpanDetail }) {
 
 type InspectorTab = 'system_prompt' | 'messages' | 'tool_use' | 'network_usage' | 'extra'
 
-export default function FourDimInspector({ span, annotate }: { span: Span; annotate: Annotate }) {
+export default function FourDimInspector({
+  span,
+  annotate,
+  onClose,
+}: {
+  span: Span
+  annotate: Annotate
+  onClose?: () => void
+}) {
   const { m } = useI18n()
   const extra = span.span_type !== 'llm_call' && span.span_type !== 'tool_call'
   const [tab, setTab] = useState<InspectorTab>(
-    extra ? 'extra' : span.span_type === 'tool_call' ? 'tool_use' : 'system_prompt',
+    extra ? 'extra' : span.span_type === 'tool_call' ? 'tool_use' : 'messages',
   )
   const data = useLoad(span.uri, signal => api.detail(span.uri, 0, 16000, signal))
   const d = data.data
 
   const tabs: InspectorTab[] = [
-    'system_prompt',
+    ...(extra ? (['extra'] as const) : []),
     'messages',
     'tool_use',
+    'system_prompt',
     'network_usage',
-    ...(extra ? (['extra'] as const) : []),
   ]
   const extraLabel = m.inspector.extraPayload(m.spanTypes[span.span_type])
 
   return (
-    <section className="sheet" aria-label={m.inspector.aria}>
+    <section className="sheet inspector-sheet" aria-label={m.inspector.aria}>
       <div className="inspector-top">
         <div className="inspector-title-row">
           <h2>
             {spanName(span, m.spanTypes)}
-            <span className="count-text">
+            <span className="count-text" title={ms(span.duration_ms)}>
               {m.spanTypes[span.span_type]} · {m.common.turn(span.turn_idx)} ·{' '}
-              {ms(span.duration_ms)}
+              {fmtDuration(span.duration_ms)}
             </span>
           </h2>
           <div className="inspector-actions">
@@ -660,6 +697,17 @@ export default function FourDimInspector({ span, annotate }: { span: Span; annot
               <Plus size={14} />
               {m.inspector.annotate}
             </button>
+            {onClose && (
+              <button
+                type="button"
+                className="quiet icon-only compact"
+                aria-label={m.trajectory.closeInspector}
+                title={m.trajectory.closeInspector}
+                onClick={onClose}
+              >
+                <X size={16} />
+              </button>
+            )}
           </div>
         </div>
         <div className="inspector-uri-row">
@@ -677,6 +725,9 @@ export default function FourDimInspector({ span, annotate }: { span: Span; annot
             onClick={() => setTab(v)}
           >
             {v === 'extra' ? extraLabel : m.inspector.tabs[v]}
+            {v === 'system_prompt' && span.prompt_changed && (
+              <span className="tab-dot" title={m.waterfall.promptChanged} />
+            )}
           </button>
         ))}
       </div>

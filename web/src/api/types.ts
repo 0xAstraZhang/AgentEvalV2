@@ -187,6 +187,16 @@ interface Usage {
   provider_cost_usd: N
 }
 interface JudgeReference extends Scores { grade_id: string; grader_name: string; dimension: S }
+export interface SpanPreview {
+  input: S
+  output: S
+  reasoning: S
+  text: S
+  error: S
+  tool_calls: string[]
+  input_messages: string[]
+  has_more_text: boolean
+}
 export interface Span extends SpanBase, Usage {
   tool_name: S;
   system_prompt_ref: S;
@@ -196,6 +206,7 @@ export interface Span extends SpanBase, Usage {
   judge_evidence_refs: JudgeReference[];
   annotation_ids: string[];
   annotation_tags: string[]
+  preview?: SpanPreview
 }
 export interface Turn { turn_idx: number; spans: Span[] }
 export interface Waterfall {

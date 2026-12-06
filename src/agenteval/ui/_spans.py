@@ -17,6 +17,9 @@ _HEADER = """uri,span_id,parent_span_id,turn_idx,seq_idx,span_type,status,starte
     duration_ms,ttft_ms,model,response_model,tool_name,http_status,retry_attempt,is_error,error_type,
     error_signature,input_tokens,cached_input_tokens,cache_write_tokens,output_tokens,
     reasoning_tokens,provider_cost_usd,system_prompt_ref,tools_schema_ref"""
+_PREVIEW_LIMIT = 280
+_ERROR_PREVIEW_LIMIT = 240
+_MAX_TOOL_CALL_NAMES = 16
 
 
 def generation_ms(row):
@@ -36,14 +39,424 @@ def _timestamp(value):
     return stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)
 
 
-def turns_for(store, trial, grades, notes):
+def _clip(text, limit=_PREVIEW_LIMIT):
+    if not isinstance(text, str):
+        return None, False
+    stripped = text.strip()
+    if not stripped:
+        return None, False
+    if len(stripped) > limit:
+        return stripped[:limit], True
+    return stripped, False
+
+
+def _text_preview(value, limit=_PREVIEW_LIMIT):
+    if value is None:
+        return None, False
+    if isinstance(value, str):
+        return _clip(value, limit)
+    if isinstance(value, list):
+        parts = [
+            item["text"]
+            for item in value
+            if isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip()
+        ]
+        if parts:
+            return _clip("\n".join(parts), limit)
+    try:
+        encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        encoded = str(value)
+    return _clip(encoded, limit)
+
+
+def _tool_call_names(calls):
+    if not isinstance(calls, list):
+        return []
+    names = []
+    for item in calls:
+        if len(names) >= _MAX_TOOL_CALL_NAMES:
+            break
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function")
+        name = fn.get("name") if isinstance(fn, dict) else item.get("name")
+        if isinstance(name, str) and name.strip():
+            names.append(name.strip())
+    return names
+
+
+def _empty_preview():
+    return dict(
+        input=None,
+        output=None,
+        reasoning=None,
+        text=None,
+        error=None,
+        tool_calls=[],
+        input_messages=[],
+        has_more_text=False,
+    )
+
+
+def _load_blob_previews(store, refs):
+    shas = sorted({ref.removeprefix("sha256:") for ref in refs if isinstance(ref, str) and ref})
+    if not shas:
+        return {}
+    result = {}
+    for start in range(0, len(shas), 500):
+        chunk = shas[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        for sha, preview in store.db.execute(
+            f"SELECT sha256, preview_text FROM blobs WHERE sha256 IN ({placeholders})",
+            chunk,
+        ):
+            result[sha] = preview
+    return result
+
+
+def _blob_preview(blob_previews, ref, limit=_PREVIEW_LIMIT):
+    if not isinstance(ref, str) or not ref:
+        return None, False
+    raw = blob_previews.get(ref.removeprefix("sha256:"))
+    if raw is None:
+        return None, False
+    text, clipped = _clip(raw, limit)
+    return text, clipped or len(raw) >= 512
+
+
+def _response_preview_from_dict(resp):
+    if not isinstance(resp, dict):
+        return None, None, [], False
+    reasoning, _ = _text_preview(resp.get("reasoning_content") or resp.get("thinking"))
+    text, more = _text_preview(resp.get("content"))
+    tool_calls = _tool_call_names(resp.get("tool_calls"))
+    return reasoning, text, tool_calls, more
+
+
+def _node_text_preview(node, limit=_PREVIEW_LIMIT):
+    if not present(node):
+        return None, False
+    if node.data[node.start] == 34:
+        page = node.page(0, limit + 32)
+        text, clipped = _clip(page.text, limit)
+        return text, clipped or page.truncated
+    val = _bounded_value(node, 0, limit + 32)
+    return _text_preview(val, limit)
+
+
+def _response_preview_from_node(node):
+    if not present(node):
+        return None, None, [], False
+    fields = dict(node.children())
+    r_node = fields.get("reasoning_content")
+    if not present(r_node):
+        r_node = fields.get("thinking")
+    c_node = fields.get("content")
+    tc_node = fields.get("tool_calls")
+    reasoning, _ = _node_text_preview(r_node)
+    text, more = _node_text_preview(c_node)
+    tc_val = _bounded_value(tc_node, 0, 4096) if present(tc_node) else None
+    tool_calls = _tool_call_names(tc_val)
+    return reasoning, text, tool_calls, more
+
+
+def _user_messages_from_node(root):
+    users = []
+    if not present(root):
+        return users
+    for _, msg in root.children():
+        mf = dict(msg.children())
+        role = mf.get("role")
+        if present(role) and role.load() == "user":
+            content = _bounded_value(mf.get("content"), 0, _PREVIEW_LIMIT + 32)
+            text, _ = _text_preview(content)
+            users.append(text or "")
+    return users
+
+
+def _locate_user_transitions(store, rows, parsed_inline):
+    """Find where new user messages enter across llm_call spans in O(K log N) bounded reads."""
+    llm_indices = [i for i, r in enumerate(rows) if r["span_type"] == "llm_call"]
+    if not llm_indices:
+        return {}
+
+    blob_cache = {}
+    row_cache = {}
+
+    def users_at(idx):
+        if idx in row_cache:
+            return row_cache[idx]
+        row = rows[idx]
+        parsed = parsed_inline[idx]
+        users = []
+        if parsed is not None:
+            ref = parsed.get("messages_blob_ref")
+            if isinstance(ref, str) and ref:
+                if ref not in blob_cache:
+                    try:
+                        with json_blob(store.blobs, ref) as root:
+                            blob_cache[ref] = _user_messages_from_node(root)
+                    except FileNotFoundError:
+                        blob_cache[ref] = []
+                users = blob_cache[ref]
+            elif isinstance(parsed.get("messages"), list):
+                for m in parsed["messages"]:
+                    if isinstance(m, dict) and m.get("role") == "user":
+                        text, _ = _text_preview(m.get("content"))
+                        users.append(text or "")
+        else:
+            try:
+                with payload_fields(store, row) as fields:
+                    ref = _ref(fields, "messages")
+                    if ref:
+                        if ref not in blob_cache:
+                            with json_blob(store.blobs, ref) as root:
+                                blob_cache[ref] = _user_messages_from_node(root)
+                        users = blob_cache[ref]
+                    else:
+                        users = _user_messages_from_node(fields.get("messages"))
+            except FileNotFoundError:
+                users = []
+        row_cache[idx] = users
+        return users
+
+    transitions = {}
+    u_first = users_at(llm_indices[0])
+    first_non_empty = [u for u in u_first if u]
+    if first_non_empty:
+        transitions[llm_indices[0]] = first_non_empty
+    if len(llm_indices) == 1:
+        return transitions
+
+    u_last = users_at(llm_indices[-1])
+
+    def locate(lo_pos, hi_pos, u_lo, u_hi):
+        if u_lo == u_hi or hi_pos <= lo_pos:
+            return
+        if hi_pos == lo_pos + 1:
+            if len(u_hi) > len(u_lo) and u_hi[: len(u_lo)] == u_lo:
+                added = [u for u in u_hi[len(u_lo) :] if u]
+            elif u_hi and u_hi[-1] and (not u_lo or u_hi[-1] != u_lo[-1]):
+                added = [u_hi[-1]]
+            else:
+                added = []
+            if added:
+                transitions[llm_indices[hi_pos]] = added
+            return
+        mid = (lo_pos + hi_pos) // 2
+        u_mid = users_at(llm_indices[mid])
+        locate(lo_pos, mid, u_lo, u_mid)
+        locate(mid, hi_pos, u_mid, u_hi)
+
+    locate(0, len(llm_indices) - 1, u_first, u_last)
+    return transitions
+
+
+def _attach_previews(store, rows, spans):
+    parsed_inline = []
+    needed_refs = []
+    for row in rows:
+        if row["payload_blob_ref"]:
+            parsed_inline.append(None)
+            continue
+        try:
+            payload = json.loads(row["payload_json"])
+        except ValueError:
+            payload = {}
+        parsed_inline.append(payload)
+        kind = row["span_type"]
+        if kind == "tool_call":
+            for key in ("raw_arguments_blob_ref", "raw_result_blob_ref"):
+                if ref := payload.get(key):
+                    needed_refs.append(ref)
+        elif kind == "retrieval":
+            docs = payload.get("documents")
+            if isinstance(docs, list) and docs and isinstance(docs[0], dict):
+                if ref := docs[0].get("text_blob_ref"):
+                    needed_refs.append(ref)
+
+    blob_previews = _load_blob_previews(store, needed_refs)
+    transitions = _locate_user_transitions(store, rows, parsed_inline)
+
+    for idx, (row, span, payload) in enumerate(zip(rows, spans, parsed_inline, strict=True)):
+        preview = _empty_preview()
+        kind = row["span_type"]
+        is_err = bool(span["is_error"]) or span["status"] in ("error", "timeout")
+
+        if kind == "llm_call":
+            preview["input_messages"] = transitions.get(idx, [])
+            if payload is not None:
+                resp = payload.get("response_message")
+                if isinstance(resp, dict):
+                    r, t, tc, more = _response_preview_from_dict(resp)
+                elif ref := payload.get("response_blob_ref"):
+                    try:
+                        with json_blob(store.blobs, ref) as root:
+                            r, t, tc, more = _response_preview_from_node(root)
+                    except FileNotFoundError:
+                        r, t, tc, more = None, None, [], False
+                else:
+                    r, t, tc, more = None, None, [], False
+                err_val = payload.get("raw_error") if is_err or payload.get("raw_error") else None
+                err_text, _ = _text_preview(err_val, _ERROR_PREVIEW_LIMIT)
+            else:
+                try:
+                    with payload_fields(store, row) as fields:
+                        ref = _ref(fields, "response_message")
+                        if ref:
+                            with json_blob(store.blobs, ref) as root:
+                                r, t, tc, more = _response_preview_from_node(root)
+                        else:
+                            r, t, tc, more = _response_preview_from_node(
+                                fields.get("response_message")
+                            )
+                        err_val = _bounded_value(fields.get("raw_error"), 0, _ERROR_PREVIEW_LIMIT)
+                        err_text, _ = _text_preview(err_val, _ERROR_PREVIEW_LIMIT)
+                except FileNotFoundError:
+                    r, t, tc, more, err_text = None, None, [], False, None
+            preview["reasoning"] = r
+            preview["text"] = t
+            preview["tool_calls"] = tc
+            preview["has_more_text"] = more
+            preview["error"] = err_text
+
+        elif kind == "tool_call":
+            if payload is not None:
+                if ref := payload.get("raw_arguments_blob_ref"):
+                    inp, _ = _blob_preview(blob_previews, ref)
+                else:
+                    inp, _ = _text_preview(payload.get("raw_arguments"))
+                if ref := payload.get("raw_result_blob_ref"):
+                    out, _ = _blob_preview(blob_previews, ref)
+                else:
+                    out, _ = _text_preview(payload.get("raw_result"))
+                err_src = payload.get("error_traceback") or payload.get("error_type")
+                err_text, _ = (
+                    _text_preview(err_src, _ERROR_PREVIEW_LIMIT) if is_err else (None, False)
+                )
+            else:
+                try:
+                    with payload_fields(store, row) as fields:
+                        arg_page = field_page(
+                            store, fields, "raw_arguments", REFS["raw_arguments"], 0, _PREVIEW_LIMIT
+                        )
+                        res_page = field_page(
+                            store, fields, "raw_result", REFS["raw_result"], 0, _PREVIEW_LIMIT
+                        )
+                        inp, _ = _clip(arg_page.text) if arg_page else (None, False)
+                        out, _ = _clip(res_page.text) if res_page else (None, False)
+                        err_val = (
+                            _bounded_value(fields.get("error_traceback"), 0, _ERROR_PREVIEW_LIMIT)
+                            or row["error_type"]
+                        )
+                        err_text, _ = (
+                            _text_preview(err_val, _ERROR_PREVIEW_LIMIT)
+                            if is_err
+                            else (None, False)
+                        )
+                except FileNotFoundError:
+                    inp, out, err_text = None, None, None
+            preview["input"] = inp
+            preview["output"] = out
+            preview["error"] = err_text
+
+        elif kind == "retrieval":
+            if payload is not None:
+                source_id = payload.get("source_id")
+                query = payload.get("query")
+                q_str = f"{source_id}: {query}" if source_id and query else (query or source_id)
+                preview["input"], _ = _text_preview(q_str)
+                docs = payload.get("documents") if isinstance(payload.get("documents"), list) else []
+                if docs:
+                    first_doc = docs[0] if isinstance(docs[0], dict) else {}
+                    if ref := first_doc.get("text_blob_ref"):
+                        doc_snippet, _ = _blob_preview(blob_previews, ref, 180)
+                    else:
+                        doc_snippet, _ = _text_preview(first_doc.get("text"), 180)
+                    head = f"{len(docs)} docs"
+                    preview["output"], _ = _clip(f"{head} · {doc_snippet}" if doc_snippet else head)
+                if is_err or payload.get("raw_error"):
+                    preview["error"], _ = _text_preview(
+                        payload.get("raw_error"), _ERROR_PREVIEW_LIMIT
+                    )
+            else:
+                try:
+                    with payload_fields(store, row) as fields:
+                        q_val = _bounded_value(fields.get("query"), 0, _PREVIEW_LIMIT)
+                        preview["input"], _ = _text_preview(q_val)
+                        err_val = _bounded_value(fields.get("raw_error"), 0, _ERROR_PREVIEW_LIMIT)
+                        preview["error"], _ = _text_preview(err_val, _ERROR_PREVIEW_LIMIT)
+                except FileNotFoundError:
+                    pass
+
+        elif kind == "subagent":
+            if payload is not None:
+                name = payload.get("agent_name")
+                task = payload.get("task_summary")
+                inp_str = f"{name}: {task}" if name and task else (task or name)
+                preview["input"], _ = _text_preview(inp_str)
+                preview["output"], _ = _text_preview(payload.get("result_summary"))
+                if is_err or payload.get("raw_error"):
+                    preview["error"], _ = _text_preview(
+                        payload.get("raw_error"), _ERROR_PREVIEW_LIMIT
+                    )
+            else:
+                try:
+                    with payload_fields(store, row) as fields:
+                        preview["input"], _ = _text_preview(
+                            _bounded_value(fields.get("task_summary"), 0, _PREVIEW_LIMIT)
+                            or _bounded_value(fields.get("agent_name"), 0, _PREVIEW_LIMIT)
+                        )
+                        preview["output"], _ = _text_preview(
+                            _bounded_value(fields.get("result_summary"), 0, _PREVIEW_LIMIT)
+                        )
+                except FileNotFoundError:
+                    pass
+
+        elif kind == "user_sim":
+            if payload is not None:
+                preview["text"], preview["has_more_text"] = _text_preview(payload.get("utterance"))
+                out_parts = [
+                    str(v)
+                    for v in (payload.get("goal_progress"), payload.get("termination_reason"))
+                    if v
+                ]
+                if out_parts:
+                    preview["output"], _ = _clip(" · ".join(out_parts))
+            else:
+                try:
+                    with payload_fields(store, row) as fields:
+                        preview["text"], preview["has_more_text"] = _node_text_preview(
+                            fields.get("utterance")
+                        )
+                except FileNotFoundError:
+                    pass
+
+        elif kind == "guardrail":
+            if payload is not None:
+                gname = payload.get("guardrail_name") or ""
+                direction = payload.get("direction") or ""
+                action = payload.get("action") or ""
+                triggered = payload.get("triggered")
+                parts = [p for p in (gname, direction, action) if p]
+                if triggered:
+                    parts.append("triggered")
+                preview["input"], _ = _clip(" · ".join(parts))
+                preview["output"], _ = _text_preview(payload.get("reason"))
+
+        span["preview"] = preview
+
+
+def turns_for(store, trial, grades, notes, *, include_previews=False):
     refs = judge_references(grades)
     pins = defaultdict(list)
     for note in notes:
         pins[note["span_uri"]].append(note)
+    cols = f"{_HEADER},payload_json,payload_blob_ref" if include_previews else _HEADER
     rows = list(
         store.db.execute(
-            f"SELECT {_HEADER} FROM spans WHERE run_id=? AND trial_id=? ORDER BY turn_idx,seq_idx",
+            f"SELECT {cols} FROM spans WHERE run_id=? AND trial_id=? ORDER BY turn_idx,seq_idx",
             (trial["run_id"], trial["trial_id"]),
         )
     )
@@ -54,11 +467,14 @@ def turns_for(store, trial, grades, notes):
         origin, origin_iso = min(observed, default=(None, None))
 
     turns = defaultdict(list)
+    ordered_spans = []
     end_ms = 0.0
     previous_ref = None
     seen_llm = False
     for row in rows:
         span = dict(row)
+        span.pop("payload_json", None)
+        span.pop("payload_blob_ref", None)
         start = _timestamp(span["started_at"])
         span["rel_start_ms"] = (
             (start - origin).total_seconds() * 1000 if start and origin else end_ms
@@ -75,7 +491,10 @@ def turns_for(store, trial, grades, notes):
         span["judge_evidence_refs"] = refs[uri]
         span["annotation_ids"] = [n["annotation_id"] for n in pins[uri]]
         span["annotation_tags"] = sorted({t for n in pins[uri] for t in n["tags"]})
+        ordered_spans.append(span)
         turns[span["turn_idx"]].append(span)
+    if include_previews and rows:
+        _attach_previews(store, rows, ordered_spans)
     return turns, dict(
         origin_iso=origin_iso, total_duration_ms=max(end_ms, trial["duration_ms"] or 0)
     )
@@ -85,7 +504,7 @@ def waterfall(store, trial):
     run, tid = trial["run_id"], trial["trial_id"]
     grades = grade_rows(store, run, tid)
     notes = annotation_rows(store, run_id=run, trial_id=tid)
-    turns, timeline = turns_for(store, trial, grades, notes)
+    turns, timeline = turns_for(store, trial, grades, notes, include_previews=True)
     card = trial_card(store, trial)
     trial["triage"] = {
         k: getattr(card, k) for k in ("spin_loops", "context_jumps", "slowest_llm", "slowest_tool")

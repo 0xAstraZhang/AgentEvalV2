@@ -194,6 +194,7 @@ export interface SpanPreview {
   text: S
   error: S
   tool_calls: string[]
+  tool_calls_preview?: S
   input_messages: string[]
   has_more_text: boolean
 }

@@ -513,6 +513,7 @@ def test_waterfall_timing_prompts_and_evidence(client):
         text="found",
         error=None,
         tool_calls=[],
+        tool_calls_preview='{"id":"1"}',
         input_messages=[],
         has_more_text=False,
     )
@@ -715,6 +716,46 @@ def test_large_offloaded_schema_history_and_envelope(client, ledger, monkeypatch
                     dict(tool_name="read_file", raw_arguments={"path": "a.txt"}),
                     parent_span_id="a",
                 ),
+                step(
+                    1,
+                    "tc_inline",
+                    "llm_call",
+                    dict(
+                        response_message={
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "type": "function",
+                                    "id": "call_1",
+                                    "function": {
+                                        "name": "read",
+                                        "arguments": {"offset": 401, "limit": 500},
+                                    },
+                                }
+                            ],
+                        }
+                    ),
+                ),
+                step(
+                    1,
+                    "tc_offloaded",
+                    "llm_call",
+                    dict(
+                        response_message={
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "type": "function",
+                                    "id": "call_2",
+                                    "function": {
+                                        "name": "write",
+                                        "arguments": {"path": "out.md", "content": LARGE},
+                                    },
+                                }
+                            ],
+                        }
+                    ),
+                ),
             ],
         )
     monkeypatch.setattr(BlobStore, "get_text", lambda *_: pytest.fail("whole offloaded field read"))
@@ -723,6 +764,14 @@ def test_large_offloaded_schema_history_and_envelope(client, ledger, monkeypatch
     assert large_preview["text"].startswith("報告🙂") and large_preview["has_more_text"] is True
     assert large_preview["input_messages"] and large_preview["input_messages"][0].startswith("報告🙂")
     assert large_preview["error"].startswith("報告🙂")
+    tc_inline_preview, tc_offloaded_preview = (
+        s["preview"] for s in wf_large["turns"][1]["spans"]
+    )
+    assert tc_inline_preview["text"] is None and tc_inline_preview["reasoning"] is None
+    assert tc_inline_preview["tool_calls"] == ["read"]
+    assert tc_inline_preview["tool_calls_preview"] == 'read({"limit":500,"offset":401})'
+    assert tc_offloaded_preview["tool_calls"] == ["write"]
+    assert tc_offloaded_preview["tool_calls_preview"].startswith('write({"content":"報告🙂')
     uri = "eval://base/b-large/turn/0/span/a"
     data = fetch(client, "/api/spans/detail", uri=uri, limit=64)
     schema, messages = data["tools_schema"], data["messages"]

@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react'
-import { ExternalLink, Info, Plus, Wrench, X } from 'lucide-react'
+import { ExternalLink, Info, Plus, X } from 'lucide-react'
 import { api } from '../api/client'
 import type { Json, Message, Span, SpanDetail } from '../api/types'
 import {
@@ -351,9 +351,31 @@ function RequestSystemPromptCollapsible({
   )
 }
 
-function extractCallInfo(call: Json): { id: string | null; name: string; argsPreview: string } {
+function formatCallArguments(rawArgs: Json): string | null {
+  if (rawArgs === null || rawArgs === undefined) return null
+  if (typeof rawArgs === 'string') {
+    const trimmed = rawArgs.trim()
+    if (!trimmed) return null
+    try {
+      const parsed: Json = JSON.parse(trimmed)
+      if (parsed !== null && typeof parsed === 'object') {
+        return JSON.stringify(parsed, null, 2)
+      }
+    } catch {
+      /* Preserve raw string if not valid JSON. */
+    }
+    return trimmed
+  }
+  return printable(rawArgs)
+}
+
+function extractCallInfo(call: Json): {
+  id: string | null
+  name: string
+  formattedArgs: string | null
+} {
   if (!call || typeof call !== 'object' || Array.isArray(call)) {
-    return { id: null, name: 'tool', argsPreview: singleLine(printable(call)) }
+    return { id: null, name: 'tool', formattedArgs: printable(call) }
   }
   const fn =
     call['function'] && typeof call['function'] === 'object' && !Array.isArray(call['function'])
@@ -361,9 +383,9 @@ function extractCallInfo(call: Json): { id: string | null; name: string; argsPre
       : call
   const id = typeof call['id'] === 'string' ? call['id'] : null
   const name = typeof fn['name'] === 'string' ? fn['name'] : 'tool'
-  const rawArgs = fn['arguments'] ?? call['input'] ?? null
-  const argsPreview = rawArgs !== null ? singleLine(printable(rawArgs)) : ''
-  return { id, name, argsPreview }
+  const rawArgs = fn['arguments'] ?? call['arguments'] ?? call['input'] ?? null
+  const formattedArgs = formatCallArguments(rawArgs)
+  return { id, name, formattedArgs }
 }
 
 export default function MessageInspector({
@@ -398,6 +420,47 @@ export default function MessageInspector({
     if (!span || span.span_type !== 'llm_call') return []
     return spans.filter(s => s.span_type === 'tool_call' && s.parent_span_id === span.span_id)
   }, [span, spans])
+
+  const llmMessage = useMemo(() => {
+    if (!d) return null
+    const r = d.response_message
+    const hasContent =
+      r.content !== null && (typeof r.content !== 'string' || r.content.trim() !== '')
+    const hasReasoning =
+      r.reasoning_content !== null &&
+      (typeof r.reasoning_content !== 'string' || r.reasoning_content.trim() !== '')
+    const hasToolCalls =
+      r.tool_calls !== null && (!Array.isArray(r.tool_calls) || r.tool_calls.length > 0)
+    const hasOutput = hasContent || hasReasoning || hasToolCalls
+    const role = typeof r.role === 'string' && r.role.trim() ? r.role.trim() : 'assistant'
+    const rawObj: Record<string, Json> = { role }
+    if (r.content !== null) rawObj.content = r.content
+    if (r.reasoning_content !== null) rawObj.reasoning_content = r.reasoning_content
+    if (r.tool_calls !== null) rawObj.tool_calls = r.tool_calls
+    const rawJson = hasOutput ? JSON.stringify(rawObj, null, 2) : null
+    const calls = hasToolCalls
+      ? Array.isArray(r.tool_calls)
+        ? r.tool_calls
+        : [r.tool_calls]
+      : []
+    const primaryCopyText = hasContent ? printable(r.content) : rawJson
+    const primaryAnnotateField = hasContent
+      ? 'response_message.content'
+      : hasToolCalls
+        ? 'response_message.tool_calls'
+        : 'response_message.reasoning_content'
+    return {
+      role,
+      hasContent,
+      hasReasoning,
+      hasToolCalls,
+      hasOutput,
+      rawJson,
+      calls,
+      primaryCopyText,
+      primaryAnnotateField,
+    }
+  }, [d])
 
   // Header metadata
   const headerTitle = isSystem
@@ -765,9 +828,9 @@ export default function MessageInspector({
                       </button>
                     ))}
                   </div>
-                  {d.response_message.content !== null && (
+                  {llmMessage?.primaryCopyText && (
                     <div className="field-head-actions">
-                      <CopyButton value={printable(d.response_message.content)} />
+                      <CopyButton value={llmMessage.primaryCopyText} />
                       <button
                         type="button"
                         className="compact quiet"
@@ -782,10 +845,10 @@ export default function MessageInspector({
                         onClick={() =>
                           annotate({
                             uri: d.meta.uri,
-                            field: 'response_message.content',
+                            field: llmMessage.primaryAnnotateField,
                             snippet:
                               textSelectionRef.current ||
-                              printable(d.response_message.content).slice(0, 600),
+                              llmMessage.primaryCopyText!.slice(0, 600),
                           })
                         }
                       >
@@ -796,115 +859,138 @@ export default function MessageInspector({
                   )}
                 </div>
 
-                {/* Assistant text reply */}
-                {d.response_message.content !== null ? (
-                  <div className="field-section">
+                {/* Unified model message (text reply, thinking, and/or tool call requests) */}
+                {llmMessage?.hasOutput ? (
+                  <div className="field-section model-message-section">
                     <div className="field-section-head">
-                      <h4>{m.inspector.assistantReply}</h4>
+                      <h4>
+                        {m.inspector.modelMessage}
+                        <span className="model-role-pill">
+                          {m.inspector.roleLabel(llmMessage.role)}
+                        </span>
+                      </h4>
                     </div>
-                    <ContentView
-                      text={printable(d.response_message.content)}
-                      mode={effectiveTextMode}
-                      preRef={contentPreRef}
-                    />
+
+                    {effectiveTextMode === 'raw' &&
+                    !llmMessage.hasContent &&
+                    !llmMessage.hasReasoning &&
+                    llmMessage.rawJson ? (
+                      <pre className="message-body raw-content-block" ref={contentPreRef}>
+                        {llmMessage.rawJson}
+                      </pre>
+                    ) : (
+                      <div className="model-message-stack">
+                        {llmMessage.hasContent && (
+                          <ContentView
+                            text={printable(d.response_message.content)}
+                            mode={effectiveTextMode}
+                            preRef={contentPreRef}
+                          />
+                        )}
+
+                        {llmMessage.hasReasoning && (
+                          <details className="inspector-collapsible thinking-collapsible" open>
+                            <summary>
+                              <span>{m.inspector.thinkingReasoning}</span>
+                              <span className="count-text tabular">
+                                {m.inspector.charsCount(
+                                  num(printable(d.response_message.reasoning_content).length, 0),
+                                )}
+                              </span>
+                            </summary>
+                            <div className="inspector-collapsible-body">
+                              <div className="field-section-head">
+                                <span />
+                                <div className="field-head-actions">
+                                  <CopyButton
+                                    value={printable(d.response_message.reasoning_content)}
+                                  />
+                                  <button
+                                    type="button"
+                                    className="compact quiet"
+                                    onClick={() =>
+                                      annotate({
+                                        uri: d.meta.uri,
+                                        field: 'response_message.reasoning_content',
+                                        snippet: printable(
+                                          d.response_message.reasoning_content,
+                                        ).slice(0, 600),
+                                      })
+                                    }
+                                  >
+                                    <Plus size={13} />
+                                    {m.inspector.annotate}
+                                  </button>
+                                </div>
+                              </div>
+                              <ContentView
+                                text={printable(d.response_message.reasoning_content)}
+                                mode={effectiveTextMode}
+                              />
+                            </div>
+                          </details>
+                        )}
+
+                        {llmMessage.hasToolCalls && (
+                          <div className="model-tool-requests">
+                            <div className="field-section-head">
+                              <span className="tool-def-sublabel">
+                                {m.inspector.toolCallRequests}
+                                {llmMessage.calls.length > 1
+                                  ? ` (${llmMessage.calls.length})`
+                                  : ''}
+                              </span>
+                            </div>
+                            <div className="llm-tool-calls-list">
+                              {llmMessage.calls.map((call, idx) => {
+                                const info = extractCallInfo(call)
+                                const matchedSpan =
+                                  (info.id
+                                    ? childToolSpans.find(
+                                        s =>
+                                          s.span_id.includes(info.id!) ||
+                                          s.uri.includes(info.id!),
+                                      )
+                                    : null) ??
+                                  childToolSpans.filter(s => s.tool_name === info.name)[idx] ??
+                                  childToolSpans.find(s => s.tool_name === info.name) ??
+                                  null
+                                const callBody =
+                                  effectiveTextMode === 'raw'
+                                    ? printable(call)
+                                    : info.formattedArgs ?? printable(call)
+                                return (
+                                  <div key={info.id ?? idx} className="llm-tool-call-item">
+                                    <div className="llm-tool-call-head">
+                                      <strong className="mono">{info.name}</strong>
+                                      {info.id && <code className="mono muted">{info.id}</code>}
+                                      {matchedSpan && (
+                                        <button
+                                          type="button"
+                                          className="compact quiet"
+                                          onClick={() => onJumpSpan(matchedSpan.uri)}
+                                        >
+                                          <ExternalLink size={12} />
+                                          {m.inspector.jumpToTool}
+                                        </button>
+                                      )}
+                                    </div>
+                                    {callBody && (
+                                      <pre className="code-block compact-code">{callBody}</pre>
+                                    )}
+                                  </div>
+                                )
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 ) : (
-                  d.response_message.reasoning_content === null &&
-                  d.response_message.tool_calls === null &&
                   d.network_usage.raw_error === null && (
                     <div className="empty-state">{m.inspector.noTextContent}</div>
                   )
-                )}
-
-                {/* Thinking / Reasoning */}
-                {d.response_message.reasoning_content !== null && (
-                  <details className="inspector-collapsible thinking-collapsible" open>
-                    <summary>
-                      <span>{m.inspector.thinkingReasoning}</span>
-                      <span className="count-text tabular">
-                        {m.inspector.charsCount(
-                          num(printable(d.response_message.reasoning_content).length, 0),
-                        )}
-                      </span>
-                    </summary>
-                    <div className="inspector-collapsible-body">
-                      <div className="field-section-head">
-                        <span />
-                        <div className="field-head-actions">
-                          <CopyButton value={printable(d.response_message.reasoning_content)} />
-                          <button
-                            type="button"
-                            className="compact quiet"
-                            onClick={() =>
-                              annotate({
-                                uri: d.meta.uri,
-                                field: 'response_message.reasoning_content',
-                                snippet: printable(d.response_message.reasoning_content).slice(
-                                  0,
-                                  600,
-                                ),
-                              })
-                            }
-                          >
-                            <Plus size={13} />
-                            {m.inspector.annotate}
-                          </button>
-                        </div>
-                      </div>
-                      <ContentView
-                        text={printable(d.response_message.reasoning_content)}
-                        mode={effectiveTextMode}
-                      />
-                    </div>
-                  </details>
-                )}
-
-                {/* Tool calls initiated by this LLM turn */}
-                {d.response_message.tool_calls !== null && (
-                  <div className="field-section">
-                    <div className="field-section-head">
-                      <h4>
-                        <Wrench size={14} className="muted" />
-                        {m.inspector.toolCalls}
-                      </h4>
-                    </div>
-                    <div className="llm-tool-calls-list">
-                      {(Array.isArray(d.response_message.tool_calls)
-                        ? d.response_message.tool_calls
-                        : [d.response_message.tool_calls]
-                      ).map((call, idx) => {
-                        const info = extractCallInfo(call)
-                        const matchedSpan =
-                          (info.id
-                            ? childToolSpans.find(s => s.span_id.includes(info.id!) || s.uri.includes(info.id!))
-                            : null) ??
-                          childToolSpans.filter(s => s.tool_name === info.name)[idx] ??
-                          childToolSpans.find(s => s.tool_name === info.name) ??
-                          null
-                        return (
-                          <div key={info.id ?? idx} className="llm-tool-call-item">
-                            <div className="llm-tool-call-head">
-                              <strong className="mono">{info.name}</strong>
-                              {info.id && <code className="mono muted">{info.id}</code>}
-                              {matchedSpan && (
-                                <button
-                                  type="button"
-                                  className="compact quiet"
-                                  onClick={() => onJumpSpan(matchedSpan.uri)}
-                                >
-                                  <ExternalLink size={12} />
-                                  {m.inspector.jumpToTool}
-                                </button>
-                              )}
-                            </div>
-                            {info.argsPreview && (
-                              <pre className="code-block compact-code">{printable(call)}</pre>
-                            )}
-                          </div>
-                        )
-                      })}
-                    </div>
-                  </div>
                 )}
 
                 {d.response_message.raw_blob_ref && (

@@ -354,8 +354,8 @@ export default function TrajectoryStream({
                           {item.primaryText}
                         </span>
                       ) : item.toolCallNames.length > 0 ? (
-                        <span className="traj-tool-intent">
-                          {t.callsTools(item.toolCallNames)}
+                        <span className="traj-text">
+                          {item.toolCallNames.map(name => `${name}()`).join('; ')}
                         </span>
                       ) : (
                         <span className="traj-text muted">{item.title ?? '-'}</span>

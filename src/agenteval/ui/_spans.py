@@ -76,20 +76,110 @@ def _text_preview(value, limit=_PREVIEW_LIMIT):
     return _clip(encoded, limit)
 
 
-def _tool_call_names(calls):
-    if not isinstance(calls, list):
-        return []
+def _tool_call_args_str(value, limit=_PREVIEW_LIMIT):
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()[: limit + 32]
+    try:
+        encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        encoded = str(value)
+    return encoded.strip()[: limit + 32]
+
+
+def _tool_calls_summary(calls, limit=_PREVIEW_LIMIT):
+    if not isinstance(calls, list) or not calls:
+        return [], None
     names = []
-    for item in calls:
-        if len(names) >= _MAX_TOOL_CALL_NAMES:
+    parts = []
+    total_len = 0
+    for item in calls[:_MAX_TOOL_CALL_NAMES]:
+        if isinstance(item, dict):
+            fn = item.get("function")
+            fn_dict = fn if isinstance(fn, dict) else None
+            raw_name = (fn_dict.get("name") if fn_dict else None) or item.get("name")
+            name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+            if name:
+                names.append(name)
+            if total_len < limit + 32:
+                if name:
+                    raw_args = fn_dict.get("arguments") if fn_dict else None
+                    if raw_args is None:
+                        raw_args = item.get("arguments")
+                    if raw_args is None:
+                        raw_args = item.get("input")
+                    args_str = _tool_call_args_str(raw_args, limit)
+                    part = f"{name}({args_str})"
+                else:
+                    part = _tool_call_args_str(item, limit)
+                if part:
+                    parts.append(part)
+                    total_len += len(part) + 2
+        elif total_len < limit + 32:
+            part = _tool_call_args_str(item, limit)
+            if part:
+                parts.append(part)
+                total_len += len(part) + 2
+    preview, _ = _clip("; ".join(parts), limit) if parts else (None, False)
+    return names, preview
+
+
+def _tool_calls_summary_from_node(node, limit=_PREVIEW_LIMIT):
+    if not present(node):
+        return [], None
+    if node.data[node.start] != 91:  # not a JSON array
+        val = _bounded_value(node, 0, limit + 32)
+        preview, _ = _text_preview(val, limit)
+        return [], preview
+    names = []
+    parts = []
+    total_len = 0
+    for idx, item in node.children():
+        if idx >= _MAX_TOOL_CALL_NAMES:
             break
-        if not isinstance(item, dict):
+        if not present(item):
             continue
-        fn = item.get("function")
-        name = fn.get("name") if isinstance(fn, dict) else item.get("name")
-        if isinstance(name, str) and name.strip():
-            names.append(name.strip())
-    return names
+        if item.data[item.start] == 123:  # '{'
+            fields = dict(item.children())
+            fn_node = fields.get("function")
+            fn_fields = (
+                dict(fn_node.children())
+                if present(fn_node) and fn_node.data[fn_node.start] == 123
+                else None
+            )
+            name_node = fn_fields.get("name") if fn_fields else None
+            if not present(name_node):
+                name_node = fields.get("name")
+            name = None
+            if present(name_node) and name_node.data[name_node.start] == 34:
+                raw_name = name_node.page(0, 128).text.strip()
+                if raw_name:
+                    name = raw_name
+                    names.append(name)
+            if total_len < limit + 32:
+                if name:
+                    args_node = fn_fields.get("arguments") if fn_fields else None
+                    if not present(args_node):
+                        args_node = fields.get("arguments")
+                    if not present(args_node):
+                        args_node = fields.get("input")
+                    args_str = (
+                        args_node.page(0, limit + 32).text.strip() if present(args_node) else ""
+                    )
+                    part = f"{name}({args_str})"
+                else:
+                    part = item.page(0, limit + 32).text.strip()
+                if part:
+                    parts.append(part)
+                    total_len += len(part) + 2
+        elif total_len < limit + 32:
+            part = item.page(0, limit + 32).text.strip()
+            if part:
+                parts.append(part)
+                total_len += len(part) + 2
+    preview, _ = _clip("; ".join(parts), limit) if parts else (None, False)
+    return names, preview
 
 
 def _empty_preview():
@@ -100,6 +190,7 @@ def _empty_preview():
         text=None,
         error=None,
         tool_calls=[],
+        tool_calls_preview=None,
         input_messages=[],
         has_more_text=False,
     )
@@ -133,11 +224,11 @@ def _blob_preview(blob_previews, ref, limit=_PREVIEW_LIMIT):
 
 def _response_preview_from_dict(resp):
     if not isinstance(resp, dict):
-        return None, None, [], False
+        return None, None, [], None, False
     reasoning, _ = _text_preview(resp.get("reasoning_content") or resp.get("thinking"))
     text, more = _text_preview(resp.get("content"))
-    tool_calls = _tool_call_names(resp.get("tool_calls"))
-    return reasoning, text, tool_calls, more
+    tool_calls, tc_preview = _tool_calls_summary(resp.get("tool_calls"))
+    return reasoning, text, tool_calls, tc_preview, more
 
 
 def _node_text_preview(node, limit=_PREVIEW_LIMIT):
@@ -153,7 +244,7 @@ def _node_text_preview(node, limit=_PREVIEW_LIMIT):
 
 def _response_preview_from_node(node):
     if not present(node):
-        return None, None, [], False
+        return None, None, [], None, False
     fields = dict(node.children())
     r_node = fields.get("reasoning_content")
     if not present(r_node):
@@ -162,9 +253,8 @@ def _response_preview_from_node(node):
     tc_node = fields.get("tool_calls")
     reasoning, _ = _node_text_preview(r_node)
     text, more = _node_text_preview(c_node)
-    tc_val = _bounded_value(tc_node, 0, 4096) if present(tc_node) else None
-    tool_calls = _tool_call_names(tc_val)
-    return reasoning, text, tool_calls, more
+    tool_calls, tc_preview = _tool_calls_summary_from_node(tc_node)
+    return reasoning, text, tool_calls, tc_preview, more
 
 
 def _user_messages_from_node(root):
@@ -295,15 +385,15 @@ def _attach_previews(store, rows, spans):
             if payload is not None:
                 resp = payload.get("response_message")
                 if isinstance(resp, dict):
-                    r, t, tc, more = _response_preview_from_dict(resp)
+                    r, t, tc, tc_preview, more = _response_preview_from_dict(resp)
                 elif ref := payload.get("response_blob_ref"):
                     try:
                         with json_blob(store.blobs, ref) as root:
-                            r, t, tc, more = _response_preview_from_node(root)
+                            r, t, tc, tc_preview, more = _response_preview_from_node(root)
                     except FileNotFoundError:
-                        r, t, tc, more = None, None, [], False
+                        r, t, tc, tc_preview, more = None, None, [], None, False
                 else:
-                    r, t, tc, more = None, None, [], False
+                    r, t, tc, tc_preview, more = None, None, [], None, False
                 err_val = payload.get("raw_error") if is_err or payload.get("raw_error") else None
                 err_text, _ = _text_preview(err_val, _ERROR_PREVIEW_LIMIT)
             else:
@@ -312,18 +402,19 @@ def _attach_previews(store, rows, spans):
                         ref = _ref(fields, "response_message")
                         if ref:
                             with json_blob(store.blobs, ref) as root:
-                                r, t, tc, more = _response_preview_from_node(root)
+                                r, t, tc, tc_preview, more = _response_preview_from_node(root)
                         else:
-                            r, t, tc, more = _response_preview_from_node(
+                            r, t, tc, tc_preview, more = _response_preview_from_node(
                                 fields.get("response_message")
                             )
                         err_val = _bounded_value(fields.get("raw_error"), 0, _ERROR_PREVIEW_LIMIT)
                         err_text, _ = _text_preview(err_val, _ERROR_PREVIEW_LIMIT)
                 except FileNotFoundError:
-                    r, t, tc, more, err_text = None, None, [], False, None
+                    r, t, tc, tc_preview, more, err_text = None, None, [], None, False, None
             preview["reasoning"] = r
             preview["text"] = t
             preview["tool_calls"] = tc
+            preview["tool_calls_preview"] = tc_preview
             preview["has_more_text"] = more
             preview["error"] = err_text
 

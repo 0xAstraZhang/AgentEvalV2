@@ -91,7 +91,9 @@ export default function SwimlaneMinimap({
     ? readoutItem.title
       ? `${readoutItem.title}${readoutItem.primaryText ? ' ' + readoutItem.primaryText : ''}`
       : readoutItem.primaryText ||
-        (readoutItem.toolCallNames.length ? t.callsTools(readoutItem.toolCallNames) : '-')
+        (readoutItem.toolCallNames.length
+          ? readoutItem.toolCallNames.map(name => `${name}()`).join('; ')
+          : '-')
     : null
 
   return (

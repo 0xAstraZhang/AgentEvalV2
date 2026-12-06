@@ -165,11 +165,12 @@ function summarizeSpan(s: Span, isSubcall: boolean) {
     }
     const text = singleLine(p?.text)
     const reasoning = singleLine(p?.reasoning)
+    const toolCallsPreview = singleLine(p?.tool_calls_preview)
     const isFinalReply = Boolean(text) && toolCalls.length === 0
     return {
       badgeTone: (isFinalReply ? 'assistant_reply' : 'assistant_think') as BadgeTone,
       title: s.model,
-      primaryText: text || reasoning || null,
+      primaryText: text || reasoning || toolCallsPreview || null,
       secondaryText: null,
       hasReasoningWithReply: isFinalReply && Boolean(reasoning),
       toolCallNames: toolCalls,
@@ -423,6 +424,7 @@ export function buildTrajectoryModel(data: Waterfall, notes: Annotation[]): Traj
       summary.secondaryText,
       s.preview?.reasoning,
       s.preview?.text,
+      s.preview?.tool_calls_preview,
       s.preview?.error,
       ...summary.toolCallNames,
       noteTextByUri.get(s.uri),

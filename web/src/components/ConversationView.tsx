@@ -292,7 +292,7 @@ export default function ConversationView({
                               ? singleLine(step.span.preview?.reasoning) ||
                                 step.primaryText ||
                                 (step.toolCallNames.length
-                                  ? t.callsTools(step.toolCallNames)
+                                  ? step.toolCallNames.map(name => `${name}()`).join('; ')
                                   : '-')
                               : [step.primaryText, step.secondaryText].filter(Boolean).join(' → ') ||
                                 '-'}

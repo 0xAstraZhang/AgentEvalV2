@@ -2060,15 +2060,6 @@ tbody tr:last-child td {
   font-weight: 500;
 }
 
-.traj-tool-intent {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--font-mono);
-  font-size: var(--text-sm);
-  color: var(--violet-ink);
-}
-
 .traj-mini-tag {
   flex-shrink: 0;
   padding: 1px 6px;
@@ -2653,6 +2644,32 @@ tbody tr:last-child td {
 .inline-dot {
   margin-left: 6px;
   vertical-align: middle;
+}
+
+.model-role-pill {
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background-color: #f3ecff;
+  color: #6d28d9;
+  font-size: 0.72rem;
+  font-weight: 500;
+}
+
+.model-message-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.model-tool-requests {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background-color: var(--surface);
 }
 
 .llm-tool-calls-list {

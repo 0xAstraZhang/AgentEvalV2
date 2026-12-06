@@ -13,6 +13,7 @@ from .ingest import (
 )
 from .virgo import (
     convert_virgo_session,
+    convert_virgo_session_bundle,
     discover_virgo_sessions,
     is_virgo_path,
     is_virgo_session_file,
@@ -28,6 +29,7 @@ __all__ = [
     "IngestSummary",
     "build_redactor",
     "convert_virgo_session",
+    "convert_virgo_session_bundle",
     "discover_virgo_sessions",
     "ingest_source",
     "is_supported_upload_file",

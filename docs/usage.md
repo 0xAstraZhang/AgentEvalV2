@@ -31,6 +31,8 @@ agenteval ls
 agenteval rm <trajectory_id> [<trajectory_id_2> ...]
 ```
 
+导入或上传 Virgo 会话文件夹时，请保留 `session.jsonl` 与 `requests/`、`responses/`、`subagents/` 的相对位置。AgentEval 从请求正文读取系统提示、工具定义和实际发送的消息，并将每份子代理会话导入为独立轨迹。主轨迹中对应的 `agent` 调用可通过 `child_trajectory_id` 定位子轨迹。仅有旧版日志时，导入器从对话记录重建消息历史。
+
 ## 3. 对比、检视、检索与标注（CLI）
 
 每条轨迹与步骤采用单层 URI 寻址：

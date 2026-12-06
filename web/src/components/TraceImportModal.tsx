@@ -51,7 +51,11 @@ function isSupportedTracePath(relPath: string): boolean {
   const name = parts[parts.length - 1]
   if (name.endsWith('.jsonl')) return true
   if (name === '.workspace.json') return true
-  if (name.endsWith('.body') && parts.slice(0, -1).includes('responses')) return true
+  const directories = parts.slice(0, -1)
+  if (directories.includes('requests') && (name.endsWith('.json.gz') || name.endsWith('.json'))) {
+    return true
+  }
+  if (name.endsWith('.body') && directories.includes('responses')) return true
   return false
 }
 
@@ -429,7 +433,7 @@ export default function TraceImportModal({
                 ref={fileInputRef}
                 type="file"
                 multiple
-                accept=".jsonl,.body,.json,application/jsonl,application/x-ndjson"
+                accept=".jsonl,.body,.json,.json.gz,application/jsonl,application/x-ndjson"
                 hidden
                 onChange={e => {
                   onFileListChange(e.target.files)

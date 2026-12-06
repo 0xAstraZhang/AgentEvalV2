@@ -7,6 +7,7 @@ import {
   Facts,
   fmtCompactNum,
   fmtDuration,
+  isVirgoSession,
   ms,
   Notice,
   num,
@@ -312,7 +313,7 @@ function RequestSystemPromptCollapsible({
           <div className="callout info-callout">
             <Info size={15} />
             <span>
-              {sourceFormat === 'virgo_session'
+              {isVirgoSession(sourceFormat)
                 ? m.inspector.virgoPromptMissingNote
                 : m.inspector.promptUnobserved}
             </span>
@@ -415,6 +416,7 @@ export default function MessageInspector({
 
   const detailLoad = useLoad(targetUri, signal => api.detail(targetUri!, 0, 16000, signal))
   const d = detailLoad.data
+  const purpose = d?.metadata?.purpose
 
   const childToolSpans = useMemo(() => {
     if (!span || span.span_type !== 'llm_call') return []
@@ -545,6 +547,9 @@ export default function MessageInspector({
         {targetUri && (
           <div className="inspector-uri-row">
             <code className="mono">{targetUri}</code>
+            {span?.span_type === 'llm_call' && typeof purpose === 'string' && purpose && purpose !== 'agent' && (
+              <span className="traj-mini-tag">{m.inspector.callPurpose} · {purpose}</span>
+            )}
           </div>
         )}
       </div>
@@ -580,7 +585,7 @@ export default function MessageInspector({
                 <div>
                   <strong>{m.trajectory.systemPromptUnobserved}</strong>
                   <p className="muted" style={{ marginTop: 4 }}>
-                    {sourceFormat === 'virgo_session'
+                    {isVirgoSession(sourceFormat)
                       ? m.inspector.virgoPromptMissingNote
                       : m.inspector.promptUnobserved}
                   </p>

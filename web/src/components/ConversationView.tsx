@@ -3,7 +3,7 @@ import Markdown from 'react-markdown'
 import { AlertCircle, ChevronDown, ChevronRight, ExternalLink, Wrench } from 'lucide-react'
 import { api } from '../api/client'
 import type { Span, Waterfall } from '../api/types'
-import { fmtDuration, singleLine } from './shared'
+import { fmtDuration, isVirgoSession, singleLine } from './shared'
 import { badgeLabelForItem, badgeToneClass } from './SwimlaneMinimap'
 import type { TrajectoryItem, TrajectoryModel } from './trajectoryModel'
 import { useI18n } from '../i18n'
@@ -196,9 +196,9 @@ export default function ConversationView({
             </span>
           </div>
           <div className={'conv-system-preview ' + (!systemItem.hasSystemPrompt ? 'muted' : '')}>
-            {systemItem.hasSystemPrompt && systemItem.primaryText
-              ? systemItem.primaryText
-              : sourceFormat === 'virgo_session'
+            {systemItem.hasSystemPrompt
+              ? systemItem.primaryText ?? t.systemPromptEntry
+              : isVirgoSession(sourceFormat)
                 ? t.systemPromptVirgoUnobserved
                 : t.systemPromptUnobserved}
           </div>

@@ -1,5 +1,6 @@
 """Exercise the single-layer trajectory workbench through HTTP over a real WAL ledger."""
 
+import gzip
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -1231,3 +1232,185 @@ def test_ui_ingest_local_path_and_security_validation(tmp_path):
             data={"relative_paths": ["a.jsonl"], "format": "virgo"},
         )
         assert resp_bad_fmt.status_code == 400
+
+
+@pytest.mark.parametrize(("prefix", "main_id"), [("", "demo"), ("workspace/session/", "session")])
+def test_upload_virgo_subagent_with_wire_artifacts(tmp_path, prefix, main_id):
+    def custom(kind, **data):
+        return {"type": "custom", "kind": kind, "data": data}
+
+    def message(role, content, attempt_id=None, **fields):
+        return {
+            "type": "message",
+            "attempt_id": attempt_id,
+            "message": {"role": role, "content": content, **fields},
+        }
+
+    def call(name, cid, **arguments):
+        return {"type": "tool_call", "name": name, "id": cid, "arguments": arguments}
+
+    def start(sid, **data):
+        return custom("model_attempt_start", attempt_id=sid, **data)
+
+    def end(sid, **data):
+        return custom("model_attempt_end", attempt_id=sid, **data)
+
+    agent = "subagent-1"
+    main = _utp_lines(
+        {"type": "session", "id": "demo", "cwd": "/work"},
+        message("user", "Investigate"),
+        start("parent"),
+        end("parent"),
+        message(
+            "assistant",
+            [
+                call("agent", "dispatch", description="Check docs", prompt="Read"),
+                call("agent", "missing", prompt="Other"),
+            ],
+            "parent",
+        ),
+        start("failed", model_call_id="child-call", agent=agent),
+        end("failed", stop_reason="error", error_kind="transient"),
+        start("compact", agent=agent, purpose="compaction"),
+        start("retry", model_call_id="child-call", attempt=2, agent=agent),
+        end("compact"),
+        end("retry"),
+        start("finish", agent=agent),
+        end("finish"),
+        message(
+            "toolResult",
+            "child result",
+            tool_name="agent",
+            tool_call_id="dispatch",
+            timestamp=20,
+            details={"agent_id": agent, "duration": 0.5},
+        ),
+        message(
+            "toolResult",
+            "no transcript",
+            tool_name="agent",
+            tool_call_id="missing",
+            details={"agent_id": "subagent-7"},
+        ),
+        start("last"),
+        end("last"),
+        message("assistant", "main done", "last"),
+    )
+    child = _utp_lines(
+        {"type": "session", "id": agent},
+        custom("subagent_identity", model="child-model", read_only=True),
+        custom(
+            "subagent_run", description="Check docs", parent_tool_call_id="dispatch", read_only=True
+        ),
+        message("user", "Read docs"),
+        message("assistant", [call("read", "open", path="docs")]),
+        message("toolResult", "child file", tool_name="read", tool_call_id="open"),
+        message("assistant", "child done", "finish"),
+        custom("subagent_status", status="done"),
+    )
+    parameters = {"type": "object", "properties": {"prompt": {"type": "string"}}}
+    parent_schema = [
+        {
+            "type": "function",
+            "function": {
+                "name": "agent",
+                "description": "Delegate a task",
+                "parameters": parameters,
+            },
+        }
+    ]
+    child_schema = [{"name": "read", "description": "Read files", "parameters": {"type": "object"}}]
+
+    def request(system, tools):
+        return json.dumps(
+            {"messages": [{"role": "system", "content": system}], "tools": tools}
+        ).encode()
+
+    files = {
+        "session.jsonl": main,
+        f"subagents/{agent}.jsonl": child,
+        "requests/parent.1.json.gz": gzip.compress(request("parent system", parent_schema)),
+        "requests/retry.1.json": request("child system", child_schema),
+        "responses/retry.1.body": b'{"usage":{"prompt_tokens":42}}',
+    }
+    child_id = f"{main_id}--{agent}"
+    with TestClient(create_ui_app(tmp_path / "db")) as client:
+        upload = client.post(
+            "/api/ingest/upload",
+            files=[("files", (Path(name).name, blob)) for name, blob in files.items()],
+            data={"relative_paths": [prefix + name for name in files]},
+        )
+        assert upload.status_code == 200, upload.text
+        report = upload.json()
+        assert report["detected_format"] == "virgo" and report["skipped_files"] == 0
+        assert report["diagnostics"] == 0 and report["partial_trajectories"] == 0
+        assert set(report["trajectory_ids"]) == {main_id, child_id}
+
+        def waterfall(tid):
+            wf = fetch(client, f"/api/trajectories/{tid}/waterfall")
+            return wf["trajectory"], [s for turn in wf["turns"] for s in turn["spans"]]
+
+        def detail(span):
+            return fetch(client, "/api/spans/detail", uri=span["uri"])
+
+        _, main_spans = waterfall(main_id)
+        assert [s["span_type"] for s in main_spans] == [
+            "llm_call",
+            "subagent",
+            "tool_call",
+            "llm_call",
+        ]
+        owner, delegate, missing, last = main_spans
+        link = detail(delegate)
+        assert link["extra"]["child_trajectory_id"] == child_id
+        assert (
+            link["extra"]["task_summary"] == "Check docs"
+            and link["extra"]["result_summary"] == "child result"
+        )
+        assert (
+            link["meta"]["parent_span_uri"] == owner["uri"] and link["meta"]["duration_ms"] == 500
+        )
+        assert link["tools_schema"]["parsed"] == parent_schema
+        assert link["tools_schema"]["inherited_from_uri"] == owner["uri"]
+        io = link["tool_io"]
+        assert (io["tool_name"], io["call_id"]) == ("agent", "dispatch")
+        assert (io["tool_definition"]["description"], io["tool_definition"]["parameters"]) == (
+            "Delegate a task",
+            parameters,
+        )
+        assert "child_trajectory_id" not in detail(missing)["extra"]
+        assert [m["content"] for m in detail(last)["messages"]["items"] if m["role"] == "tool"] == [
+            "child result",
+            "no transcript",
+        ]
+
+        traj, child_spans = waterfall(child_id)
+        assert traj["title"] == "[subagent-1] Check docs"
+        meta = traj["metadata"]
+        assert meta["source_format"] == "virgo_subagent_session"
+        assert (meta["parent_trajectory_id"], meta["agent_id"], meta["parent_tool_call_ids"]) == (
+            main_id,
+            agent,
+            ["dispatch"],
+        )
+        assert (meta["cwd"], meta["read_only"], meta["status"]) == ("/work", True, "done")
+        assert len(child_spans) == 5
+        assert {s["span_id"]: s["purpose"] for s in child_spans if s["span_type"] == "llm_call"} == {
+            "failed": None,
+            "compact": "compaction",
+            "retry": None,
+            "finish": None,
+        }
+        assert all("metadata" not in s and "metadata_json" not in s for s in child_spans)
+        child_detail = {s["span_id"]: detail(s) for s in child_spans}
+        assert child_detail["failed"]["meta"]["status"] == "error"
+        assert child_detail["compact"]["metadata"]["purpose"] == "compaction"
+        retry = child_detail["retry"]
+        assert retry["network_usage"]["input_tokens"] == 42 and retry["metadata"]["agent"] == agent
+        assert retry["system_prompt"]["text"] == "child system"
+        assert retry["tools_schema"]["parsed"] == child_schema
+        assert child_detail["open"]["meta"]["parent_span_uri"] == retry["meta"]["uri"]
+        assert child_detail["open"]["tool_io"]["tool_definition"]["description"] == "Read files"
+        assert [
+            m["content"] for m in child_detail["finish"]["messages"]["items"] if m["role"] == "tool"
+        ] == ["child file"]

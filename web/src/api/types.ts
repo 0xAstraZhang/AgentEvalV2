@@ -196,6 +196,7 @@ export interface SpanPreview {
 }
 
 export interface Span extends SpanBase, Usage {
+  purpose?: string | null
   tool_name: S
   system_prompt_ref: S
   tools_schema_ref: S

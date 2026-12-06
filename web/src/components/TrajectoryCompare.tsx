@@ -293,6 +293,7 @@ export default function TrajectoryCompare({
                       span={inspected.selection.span}
                       userTurnNumber={inspected.selection.userTurnNumber}
                       stepIndex={inspected.selection.stepIndex}
+                      onOpenTrajectory={openReader}
                       sourceFormat={inspected.sourceFormat}
                       annotate={d => setDraft({ trajectoryId: inspected.trajectoryId, draft: d })}
                       onJumpSpan={uri => {

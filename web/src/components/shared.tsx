@@ -55,7 +55,10 @@ export const fmtTimestamp = (iso: string | null) => {
 export const spanName = (span: Span, spanTypes: Record<SpanKind, string>) =>
   span.tool_name || span.model || spanTypes[span.span_type]
 
-export type OpenReader = (trajectoryId: string, span?: string) => void
+export type OpenReader = (trajectoryId: string, spanUri?: string | null) => void
+
+export const isVirgoSession = (sourceFormat: string | null) =>
+  sourceFormat === 'virgo_session' || sourceFormat === 'virgo_subagent_session'
 
 // Associate results with their request identity even during the render before effect cleanup.
 export function useLoad<T>(key: string | null, read: (signal: AbortSignal) => Promise<T>) {

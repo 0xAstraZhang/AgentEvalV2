@@ -224,6 +224,7 @@ export default function App() {
                 onSelect={uri => navigate({ span: uri }, true)}
                 back={back}
                 backView={compareMode ? 'compare' : 'list'}
+                onOpenTrajectory={openReader}
                 onCompare={tid => openCompare(tid)}
                 onMutation={handleMutated}
               />

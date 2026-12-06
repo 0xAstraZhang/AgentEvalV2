@@ -1,17 +1,19 @@
-import { useState } from 'react'
-import { ExternalLink, Info, Plus, Terminal, X } from 'lucide-react'
+import { useState, type ReactNode } from 'react'
+import { ExternalLink, GitBranch, Info, Plus, Terminal, X } from 'lucide-react'
 import { api } from '../api/client'
-import type { BlobPage, JsonObject, Span, SpanDetail, ToolDefinition } from '../api/types'
+import type { BlobPage, Json, JsonObject, Span, SpanDetail, TextPage, ToolDefinition } from '../api/types'
 import {
   CopyButton,
   Facts,
   fmtDuration,
+  isVirgoSession,
   ms,
   Notice,
   num,
   printable,
   spanName,
   useLoad,
+  type OpenReader,
 } from './shared'
 import {
   extractRawCommand,
@@ -19,6 +21,7 @@ import {
   formatFullTimestamp,
   formatTimestamp,
   MarkdownBlock,
+  PagedText,
   Traceback,
   type Annotate,
 } from './InspectorShared'
@@ -26,6 +29,98 @@ import { useI18n } from '../i18n'
 
 function asObject(val: unknown): JsonObject | null {
   return val && typeof val === 'object' && !Array.isArray(val) ? (val as JsonObject) : null
+}
+
+function MarkdownField({ label, text, copyLabel }: {
+  label: ReactNode
+  text: string
+  copyLabel?: string
+}) {
+  const { m } = useI18n()
+  const [mode, setMode] = useState<'rendered' | 'raw'>('rendered')
+  return (
+    <div className="field-section">
+      <div className="field-section-head">
+        {label}
+        <div className="field-head-actions">
+          <div
+            className="segmented mini-segmented"
+            role="group"
+            aria-label={m.inspector.contentViewAria}
+          >
+            {(['rendered', 'raw'] as const).map(view => (
+              <button
+                type="button"
+                key={view}
+                aria-pressed={mode === view}
+                onClick={() => setMode(view)}
+              >
+                {m.inspector.contentViews[view]}
+              </button>
+            ))}
+          </div>
+          <CopyButton value={text} label={copyLabel} />
+        </div>
+      </div>
+      {mode === 'rendered' ? (
+        <div className="rendered-box">
+          <MarkdownBlock text={text} />
+        </div>
+      ) : (
+        <pre className="code-block">{text}</pre>
+      )}
+    </div>
+  )
+}
+
+function isTextPage(value: Json): value is TextPage & JsonObject {
+  const page = asObject(value)
+  return typeof page?.text === 'string' && typeof page.total_chars === 'number'
+}
+
+function SubagentTextField({ d, field, title }: {
+  d: SpanDetail
+  field: 'task_summary' | 'result_summary' | 'raw_error'
+  title: string
+}) {
+  const { m } = useI18n()
+  const value = d.extra[field]
+
+  function render(text: string | null, complete: boolean) {
+    if (!text) return null
+    const copyLabel = complete ? m.common.copy : m.common.copyLoaded
+    if (field !== 'raw_error') {
+      return <MarkdownField label={<h4>{title}</h4>} text={text} copyLabel={copyLabel} />
+    }
+    return (
+      <div className="traceback-box">
+        <div className="field-section-head">
+          <h4>{title}</h4>
+          <CopyButton value={text} label={copyLabel} />
+        </div>
+        <pre>{text}</pre>
+      </div>
+    )
+  }
+
+  if (typeof value === 'string') return render(value, true)
+  if (!isTextPage(value)) return null
+  const read = async (offset: number) => {
+    const next = (await api.detail(d.meta.uri, offset)).extra[field]
+    if (isTextPage(next)) return next
+    // Later projections can fit the full field in their shared character budget.
+    if (typeof next === 'string') {
+      return {
+        ...value,
+        offset,
+        text: Array.from(next).slice(offset).join(''),
+        truncated: false,
+        next_offset: null,
+      }
+    }
+    throw new Error(m.inspector.fieldUnavailable)
+  }
+  return <PagedText initial={value} read={read}>{render}</PagedText>
 }
 
 function ToolDefinitionSection({
@@ -42,7 +137,6 @@ function ToolDefinitionSection({
   onJumpSpan: (uri: string) => void
 }) {
   const { m } = useI18n()
-  const [descMode, setDescMode] = useState<'rendered' | 'raw'>('rendered')
   const def: ToolDefinition | null | undefined = d.tool_io.tool_definition
   const hasSchema = d.tools_schema.text !== null
 
@@ -65,41 +159,10 @@ function ToolDefinitionSection({
       {def ? (
         <div className="tool-def-card">
           {def.description && (
-            <div className="tool-def-block">
-              <div className="field-section-head">
-                <span className="tool-def-sublabel">{m.inspector.toolDescription}</span>
-                <div className="field-head-actions">
-                  <div
-                    className="segmented mini-segmented"
-                    role="group"
-                    aria-label={m.inspector.contentViewAria}
-                  >
-                    <button
-                      type="button"
-                      aria-pressed={descMode === 'rendered'}
-                      onClick={() => setDescMode('rendered')}
-                    >
-                      {m.inspector.contentViews.rendered}
-                    </button>
-                    <button
-                      type="button"
-                      aria-pressed={descMode === 'raw'}
-                      onClick={() => setDescMode('raw')}
-                    >
-                      {m.inspector.contentViews.raw}
-                    </button>
-                  </div>
-                  <CopyButton value={def.description} />
-                </div>
-              </div>
-              {descMode === 'rendered' ? (
-                <div className="rendered-box">
-                  <MarkdownBlock text={def.description} />
-                </div>
-              ) : (
-                <pre className="code-block">{def.description}</pre>
-              )}
-            </div>
+            <MarkdownField
+              label={<span className="tool-def-sublabel">{m.inspector.toolDescription}</span>}
+              text={def.description}
+            />
           )}
 
           {def.parameters !== null && def.parameters !== undefined && (
@@ -136,7 +199,7 @@ function ToolDefinitionSection({
         <div className="callout info-callout">
           <Info size={15} />
           <span>
-            {sourceFormat === 'virgo_session'
+            {isVirgoSession(sourceFormat)
               ? m.inspector.virgoToolSchemaMissingNote
               : m.inspector.toolSchemaUnobserved}
           </span>
@@ -167,6 +230,7 @@ export default function ToolInspector({
   sourceFormat,
   annotate,
   onJumpSpan,
+  onOpenTrajectory,
   onClose,
 }: {
   span: Span
@@ -175,6 +239,7 @@ export default function ToolInspector({
   sourceFormat: string | null
   annotate: Annotate
   onJumpSpan: (uri: string) => void
+  onOpenTrajectory?: OpenReader
   onClose?: () => void
 }) {
   const { m } = useI18n()
@@ -182,6 +247,8 @@ export default function ToolInspector({
   const d = detailLoad.data
 
   const isToolCall = span.span_type === 'tool_call'
+  const subagent = span.span_type === 'subagent' ? d?.extra : undefined
+  const { agent_name: agentName, child_trajectory_id: childId } = subagent ?? {}
   const detailsObj = asObject(d?.metadata?.details)
   const exitCode =
     detailsObj && typeof detailsObj.exit_code === 'number' ? detailsObj.exit_code : null
@@ -193,12 +260,13 @@ export default function ToolInspector({
       : null
 
   const status: 'error' | 'ok' | 'unobserved' =
+    subagent?.is_error === true ||
     d?.tool_io.is_error === true ||
     span.is_error === true ||
     span.status === 'error' ||
     span.status === 'timeout'
       ? 'error'
-      : d?.tool_io.is_error === false || span.status === 'ok'
+      : subagent?.is_error === false || d?.tool_io.is_error === false || span.status === 'ok'
         ? 'ok'
         : 'unobserved'
   const statusLabel =
@@ -219,6 +287,59 @@ export default function ToolInspector({
     isToolCall && d
       ? extractRawCommand(d.tool_io.raw_arguments.parsed, d.tool_io.raw_arguments.text)
       : null
+
+  const facts: [string, ReactNode][] = []
+  if (subagent) {
+    facts.push([m.spanTypes.subagent, typeof agentName === 'string' ? agentName : null])
+  }
+  if (isToolCall || subagent) {
+    if (isToolCall || d?.tool_io.tool_name) facts.push([m.inspector.toolName, d?.tool_io.tool_name])
+    if (isToolCall || d?.tool_io.call_id) facts.push([m.inspector.callId, d?.tool_io.call_id])
+  } else {
+    facts.push([m.inspector.toolName, m.spanTypes[span.span_type]])
+  }
+  const parentUri = d?.meta.parent_span_uri
+  if (parentUri) {
+    facts.push([
+      m.inspector.parentLlmCall,
+      <button
+        type="button"
+        className="compact quiet inline-jump-btn"
+        onClick={() => onJumpSpan(parentUri)}
+      >
+        <ExternalLink size={12} />
+        <code className="mono">{d?.meta.parent_span_id}</code>
+      </button>,
+    ])
+  }
+  facts.push([m.inspector.underlyingTurnIdx, num(span.turn_idx, 0)])
+  if (typeof childId === 'string' && childId.trim()) {
+    facts.push([
+      m.inspector.childTrajectory,
+      <div className="subagent-child">
+        <code>{childId}</code>
+        {onOpenTrajectory && (
+          <button
+            type="button"
+            className="primary compact"
+            onClick={() => onOpenTrajectory(childId)}
+          >
+            <GitBranch size={14} />
+            {m.inspector.openChildTrajectory}
+          </button>
+        )}
+      </div>,
+    ])
+  }
+  const toolDefinition = d && (
+    <ToolDefinitionSection
+      d={d}
+      toolName={d.tool_io.tool_name ?? span.tool_name ?? 'tool'}
+      sourceFormat={sourceFormat}
+      loadSchema={offset => load(d.tools_schema, offset, 'tools_schema')}
+      onJumpSpan={onJumpSpan}
+    />
+  )
 
   const metadataFacts: [string, string][] = []
   if (detailsObj) {
@@ -323,46 +444,12 @@ export default function ToolInspector({
               </div>
             </div>
 
-            <Facts
-              items={[
-                ...(isToolCall
-                  ? ([
-                      [m.inspector.toolName, d.tool_io.tool_name],
-                      [m.inspector.callId, d.tool_io.call_id],
-                    ] as [string, React.ReactNode][])
-                  : ([[m.inspector.toolName, m.spanTypes[span.span_type]]] as [
-                      string,
-                      React.ReactNode,
-                    ][])),
-                ...(d.meta.parent_span_uri
-                  ? ([
-                      [
-                        m.inspector.parentLlmCall,
-                        <button
-                          type="button"
-                          className="compact quiet inline-jump-btn"
-                          onClick={() => onJumpSpan(d.meta.parent_span_uri!)}
-                        >
-                          <ExternalLink size={12} />
-                          <code className="mono">{d.meta.parent_span_id}</code>
-                        </button>,
-                      ],
-                    ] as [string, React.ReactNode][])
-                  : []),
-                [m.inspector.underlyingTurnIdx, num(d.meta.turn_idx, 0)],
-              ]}
-            />
+            <Facts items={facts} />
 
             {isToolCall ? (
               <>
                 {/* Corresponding Tool System Prompt / Definition */}
-                <ToolDefinitionSection
-                  d={d}
-                  toolName={d.tool_io.tool_name ?? span.tool_name ?? 'tool'}
-                  sourceFormat={sourceFormat}
-                  loadSchema={offset => load(d.tools_schema, offset, 'tools_schema')}
-                  onJumpSpan={onJumpSpan}
-                />
+                {toolDefinition}
 
                 {/* Raw Command Block (for shell/command tools) */}
                 {rawCommand !== null && (
@@ -402,6 +489,26 @@ export default function ToolInspector({
                   read={offset => load(d.tool_io.raw_result, offset, 'raw_result')}
                   allowPreview
                 />
+              </>
+            ) : subagent ? (
+              <>
+                <SubagentTextField d={d} field="task_summary" title={m.inspector.taskSummary} />
+                <SubagentTextField d={d} field="result_summary" title={m.inspector.resultSummary} />
+                <SubagentTextField d={d} field="raw_error" title={m.inspector.rawError} />
+                {(d.tool_io.tool_definition || d.tools_schema.text !== null) && (
+                  <details className="inspector-collapsible">
+                    <summary>{m.inspector.delegatedToolDefinition}</summary>
+                    <div className="inspector-collapsible-body">{toolDefinition}</div>
+                  </details>
+                )}
+                {d.metadata?.raw_arguments != null && (
+                  <details className="inspector-collapsible">
+                    <summary>{m.inspector.delegationArguments}</summary>
+                    <div className="inspector-collapsible-body">
+                      <pre className="code-block">{printable(d.metadata.raw_arguments)}</pre>
+                    </div>
+                  </details>
+                )}
               </>
             ) : (
               <div className="field-section">

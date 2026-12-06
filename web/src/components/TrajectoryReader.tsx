@@ -27,6 +27,7 @@ import {
   num,
   OutcomeBadge,
   pct,
+  type OpenReader,
   useLoad,
 } from './shared'
 import { useI18n } from '../i18n'
@@ -51,6 +52,7 @@ interface Props {
   backView: 'list' | 'compare'
   back: () => void
   onSelect: (uri: string | null) => void
+  onOpenTrajectory: OpenReader
   onCompare: (trajectoryId: string) => void
   onMutation: () => void
 }
@@ -129,6 +131,7 @@ function Reader({
   back,
   backView,
   onSelect,
+  onOpenTrajectory,
   onCompare,
   onMutation,
 }: Props & { data: Waterfall }) {
@@ -246,6 +249,7 @@ function Reader({
   }
 
   const t = data.trajectory
+  const parentId = t.metadata?.parent_trajectory_id
   const q = t.triage
   const trajectoryUri = `eval://${trajectoryId}`
   const displayTitle = t.title || t.task_id || trajectoryId
@@ -272,10 +276,23 @@ function Reader({
   return (
     <>
       <div className="reader-nav-row">
-        <button type="button" className="quiet back-link" onClick={back}>
-          <ArrowLeft size={15} />
-          {backText}
-        </button>
+        <div className="form-actions">
+          <button type="button" className="quiet back-link" onClick={back}>
+            <ArrowLeft size={15} />
+            {backText}
+          </button>
+          {typeof parentId === 'string' && parentId && (
+            <button
+              type="button"
+              className="compact"
+              title={parentId}
+              onClick={() => onOpenTrajectory(parentId)}
+            >
+              <GitBranch size={14} />
+              {m.reader.parentTrajectory}
+            </button>
+          )}
+        </div>
         <div className="form-actions">
           <button type="button" className="compact" onClick={() => onCompare(trajectoryId)}>
             <ArrowLeftRight size={14} />
@@ -508,6 +525,7 @@ function Reader({
                 span={activeSelection.span}
                 userTurnNumber={activeSelection.userTurnNumber}
                 stepIndex={activeSelection.stepIndex}
+                onOpenTrajectory={onOpenTrajectory}
                 sourceFormat={sourceFormat}
                 annotate={setDraft}
                 onJumpSpan={uri => select([uri])}

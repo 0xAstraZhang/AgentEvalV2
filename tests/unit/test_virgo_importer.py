@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
 from agenteval.cli.main import cli
-from agenteval.importers.virgo import is_virgo_path
+from agenteval.importers import virgo
+from agenteval.importers.virgo import convert_virgo_session, is_virgo_path
 from agenteval.protocol.redaction import MASK
 from agenteval.storage import AgentEvalStore
 from agenteval.ui import create_ui_app
@@ -674,3 +677,210 @@ def test_virgo_single_file_retries_and_invalid_format(tmp_path):
     )
     assert err.exit_code != 0
 
+
+
+def _event(kind, **data):
+    return {"type": "custom", "kind": kind, "data": data}
+
+
+def _message(role, content, *, attempt_id=None, **fields):
+    return {
+        "type": "message",
+        "attempt_id": attempt_id,
+        "message": {"role": role, "content": content, **fields},
+    }
+
+
+def _artifact(directory, name, data):
+    directory.mkdir(exist_ok=True)
+    raw = json.dumps(data).encode()
+    (directory / name).write_bytes(gzip.compress(raw) if name.endswith(".gz") else raw)
+
+
+@pytest.mark.parametrize("api", ["openai", "openai-responses", "openai-codex", "anthropic"])
+def test_wire_request_and_usage_for_retry(tmp_path, api):
+    path = tmp_path / "session.jsonl"
+    _write_jsonl(
+        path,
+        [
+            {"type": "session", "id": "session"},
+            _message("user", "uncompacted history"),
+            _event(
+                "model_attempt_start", attempt_id="retry", model_call_id="call", attempt=2, api=api
+            ),
+            _event("request_header", requested_effort="high", max_tokens=100),
+            _event(
+                "model_attempt_end",
+                attempt_id="retry",
+                stop_reason="stop",
+                started_at="2026-10-11T10:00:00Z",
+                ended_at="2026-10-11T10:00:03Z",
+                duration_s=2,
+                ttft_s=0.5,
+                http_status=201,
+                endpoint="https://example.test/llm",
+                request_headers={"Authorization": "private", "X-Client": "Virgo"},
+                provider_reported_cost_usd=0.125,
+                usage={"input_tokens": 17, "output_tokens": 99, "reasoning_tokens": 4},
+            ),
+            _message(
+                "assistant",
+                [{"type": "tool_call", "id": "look-1", "name": "look", "arguments": {}}],
+                attempt_id="retry",
+                timestamp=123,
+                usage={"input": 1, "output": 2, "cache_read": 3},
+            ),
+            _message("toolResult", "found", tool_call_id="look-1", tool_name="look"),
+        ],
+    )
+    injected = {"role": "user", "content": "summary sk-ant-abcdefgh1234"}
+    parameters = {"type": "object"}
+    definition = {"name": "look", "description": "Look up", "parameters": parameters}
+    request = {"max_tokens": 50, "temperature": 0.25}
+    if api == "openai":
+        schema = {"type": "function", "function": definition}
+        request["messages"] = [{"role": "system", "content": "wire system"}, injected]
+        wire_usage = {"completion_tokens": 12}
+    elif api == "anthropic":
+        schema = {"name": "look", "description": "Look up", "input_schema": parameters}
+        request.update(system=[{"type": "text", "text": "wire system"}], messages=[injected])
+        wire_usage = {"output_tokens": 12}
+    else:
+        schema = {"type": "function", **definition}
+        request.update(instructions="wire system", input=[injected])
+        wire_usage = {"output_tokens": 12}
+    request["tools"] = [schema]
+    _artifact(tmp_path / "requests", "retry.1.json.gz", request)
+    _artifact(tmp_path / "responses", "retry.1.body", {"usage": wire_usage})
+
+    store_dir = tmp_path / "ledger"
+    result = CliRunner().invoke(cli, ["ingest", str(path), "--store-dir", str(store_dir)])
+    assert result.exit_code == 0, result.output
+    with TestClient(create_ui_app(store_dir)) as client:
+        span = client.get(
+            "/api/spans/detail", params={"uri": f"eval://{tmp_path.name}/turn/0/span/retry"}
+        ).json()
+        tool = client.get(
+            "/api/spans/detail", params={"uri": f"eval://{tmp_path.name}/turn/0/span/look-1"}
+        ).json()["tool_io"]["tool_definition"]
+    assert tool["description"] == definition["description"] and tool["parameters"] == parameters
+    assert span["system_prompt"]["text"] == "wire system"
+    assert span["tools_schema"]["parsed"] == [schema]
+    assert [m["content"] for m in span["messages"]["items"]] == [
+        *(["wire system"] if api == "openai" else []),
+        f"summary {MASK}",
+    ]
+    network = span["network_usage"]
+    assert network["sampling_params"] == {
+        "requested_effort": "high",
+        "max_tokens": 50,
+        "temperature": 0.25,
+    }
+    assert network["http_status"] == 201 and network["endpoint"] == "https://example.test/llm"
+    assert network["request_headers"] == {"Authorization": MASK, "X-Client": "Virgo"}
+    assert (network["duration_ms"], network["ttft_ms"], network["generation_tps"]) == (2000, 500, 8)
+    assert network["provider_cost_usd"] == 0.125
+    assert (network["input_tokens"], network["output_tokens"], network["reasoning_tokens"]) == (
+        17,
+        12,
+        4,
+    )
+    assert span["meta"]["started_at"] == "2026-10-11T10:00:00+00:00"
+    assert span["meta"]["ended_at"] == "2026-10-11T10:00:03+00:00"
+
+
+def test_concurrent_and_auxiliary_attempts_preserve_conversation(tmp_path):
+    path = tmp_path / "session.jsonl"
+    _write_jsonl(
+        path,
+        [
+            {"type": "session"},
+            _message("user", "hello"),
+            _event("model_attempt_start", attempt_id="a"),
+            _event("model_attempt_start", attempt_id="compact", purpose="compaction"),
+            _event("model_attempt_start", attempt_id="b", started_at="2026-10-12T03:00:00Z"),
+            _event("model_attempt_end", attempt_id="b", duration_s=3),
+            _event("model_attempt_end", attempt_id="compact", request_count=1),
+            _event("model_attempt_end", attempt_id="a", duration_s=1),
+            _message("assistant", "first", attempt_id="a"),
+            _message("assistant", "second", attempt_id="b"),
+            _event("model_attempt_start", attempt_id="last"),
+            _event("model_attempt_end", attempt_id="last"),
+            _message("assistant", "last"),
+            _event("model_attempt_start", attempt_id="goal", purpose="goal"),
+            _event(
+                "model_attempt_end",
+                attempt_id="goal",
+                stop_reason="error",
+                response_received=False,
+                ttft_s=-1,
+                request_headers={"bad": 3},
+                provider_reported_cost_usd=-1,
+                usage={"input_tokens": 0, "output_tokens": 0, "reasoning_tokens": True},
+            ),
+        ],
+    )
+    for i in (1, 2):
+        _artifact(
+            tmp_path / "requests",
+            f"a.{i}.json.gz",
+            {"messages": [{"role": "system", "content": f"redirect {i}"}]},
+        )
+        _artifact(
+            tmp_path / "requests",
+            f"compact.{i}.json",
+            {"messages": [{"role": "user", "content": f"summary {i}"}]},
+        )
+        _artifact(tmp_path / "responses", f"compact.{i}.body", {"usage": {"completion_tokens": i}})
+    _, compaction, first, second, last, goal, end = convert_virgo_session(path, "test")
+    assert compaction.metadata["purpose"] == "compaction"
+    assert compaction.payload["messages"] == [{"role": "user", "content": "summary 1"}]
+    assert compaction.payload["output_tokens"] == 2
+    assert first.payload["system_prompt"] == "redirect 2"
+    assert second.ended_at == "2026-10-12T03:00:03+00:00"
+    assert [
+        (s.span_id, s.duration_ms, s.payload["response_message"]["content"])
+        for s in (first, second)
+    ] == [("a", 1000, "first"), ("b", 3000, "second")]
+    assert [m["content"] for m in last.payload["messages"]] == ["hello", "first", "second"]
+    assert goal.payload["messages"] is None and goal.payload["input_tokens"] is None
+    assert goal.payload["response_received"] is False and goal.payload["ttft_ms"] is None
+    assert goal.payload["request_headers"] is None and goal.payload["provider_cost_usd"] is None
+    assert end.final_output == "last" and end.outcome == "UNSCORED"
+
+
+def test_artifact_limits_and_directory_boundary(tmp_path):
+    directory = tmp_path / "requests"
+    _artifact(directory, "a.2.json.gz", {"wire": True})
+    _artifact(directory, "a.10.json.gz", {"wire": "final"})
+    (directory / "a.99.json.gz").symlink_to(tmp_path / "outside")
+    (tmp_path / "outside").write_text('{"outside":true}')
+    locate = virgo._locate_numbered_artifact
+    final = locate(directory, "a", (".json.gz",), preferred_index=99)
+    assert final == directory / "a.10.json.gz"
+    assert virgo._read_json_artifact(final) == {"wire": "final"}
+    assert virgo._read_json_artifact(final, max_bytes=4) is None
+    final.write_bytes(gzip.compress(b'{"valid":true}')[:-4])
+    assert virgo._read_json_artifact(final) is None
+    assert locate(directory, "../outside", (".json",), preferred_index=1) is None
+    (tmp_path / "responses").symlink_to(directory, target_is_directory=True)
+    assert locate(tmp_path / "responses", "a", (".json.gz",)) is None
+
+
+def test_workspace_discovery_and_child_id_collisions(tmp_path):
+    main = tmp_path / "session" / "session.jsonl"
+    header = {"type": "session", "id": "test"}
+    _write_jsonl(main, [header])
+    for sid in ("subagent-10", "subagent-2", "subagent-1"):
+        _write_jsonl(main.parent / "subagents" / f"{sid}.jsonl", [header])
+    assert is_virgo_path(tmp_path)
+    assert virgo.discover_virgo_sessions(tmp_path) == [main]
+    bundle = virgo.convert_virgo_session_bundle(main, "parent", used_ids={"parent--subagent-1"})
+    assert [tid for tid, _ in bundle] == [
+        "parent",
+        "parent--subagent-1-2",
+        "parent--subagent-2",
+        "parent--subagent-10",
+    ]
+    _write_jsonl(tmp_path / "orphan" / "subagents" / "subagent-1.jsonl", [header])
+    assert not is_virgo_path(tmp_path)

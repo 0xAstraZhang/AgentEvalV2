@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-react'
 import type { Annotation } from '../api/types'
-import { fmtDuration, ms } from './shared'
+import { fmtDuration, isVirgoSession, ms } from './shared'
 import SwimlaneMinimap, { badgeLabelForItem, badgeToneClass } from './SwimlaneMinimap'
 import type { Jump, TrajectoryItem, TrajectoryModel } from './trajectoryModel'
 import { useI18n } from '../i18n'
@@ -313,11 +313,11 @@ export default function TrajectoryStream({
                 <div className="traj-body">
                   {isSystemRow ? (
                     <div className="traj-line">
-                      {item.hasSystemPrompt && item.primaryText ? (
-                        <span className="traj-text">{item.primaryText}</span>
+                      {item.hasSystemPrompt ? (
+                        <span className="traj-text">{item.primaryText ?? t.systemPromptEntry}</span>
                       ) : (
                         <span className="traj-text muted">
-                          {sourceFormat === 'virgo_session'
+                          {isVirgoSession(sourceFormat)
                             ? t.systemPromptVirgoUnobserved
                             : t.systemPromptUnobserved}
                         </span>
@@ -340,6 +340,11 @@ export default function TrajectoryStream({
                     </div>
                   ) : (
                     <div className="traj-line">
+                      {item.span?.span_type === 'llm_call' && item.span.purpose && (
+                        <span className="traj-mini-tag" title={m.inspector.callPurpose}>
+                          {item.span.purpose}
+                        </span>
+                      )}
                       {item.primaryText ? (
                         <span
                           className={

@@ -549,7 +549,9 @@ def turns_for(store, trajectory, grades, notes, *, include_previews=False):
     pins = defaultdict(list)
     for note in notes:
         pins[note["span_uri"]].append(note)
-    cols = f"{_HEADER},payload_json,payload_blob_ref" if include_previews else _HEADER
+    cols = f"{_HEADER},metadata_json"
+    if include_previews:
+        cols += ",payload_json,payload_blob_ref"
     rows = list(
         store.db.execute(
             f"SELECT {cols} FROM spans WHERE trajectory_id=? ORDER BY turn_idx,seq_idx",
@@ -571,6 +573,10 @@ def turns_for(store, trajectory, grades, notes, *, include_previews=False):
         span = dict(row)
         span.pop("payload_json", None)
         span.pop("payload_blob_ref", None)
+        purpose = _decode_metadata(span.pop("metadata_json")).get("purpose")
+        span["purpose"] = (
+            purpose if isinstance(purpose, str) and purpose and purpose != "agent" else None
+        )
         start = _timestamp(span["started_at"])
         span["rel_start_ms"] = (
             (start - origin).total_seconds() * 1000 if start and origin else end_ms
@@ -878,11 +884,19 @@ def span_detail(store, row, offset, limit):
         inherited_from_uri=source["uri"] if source and kind != "llm_call" else None,
         diff=prompt_diff(store, source, offset, limit) if source else None,
     )
-    tool_owner = _tool_owner_llm(store, row, parent_row) if kind == "tool_call" else None
+    metadata = _decode_metadata(row["metadata_json"])
+    tool_name, call_id = row["tool_name"], row["call_id"]
+    subagent_tool = metadata.get("tool_name") if kind == "subagent" else None
+    has_subagent_tool = isinstance(subagent_tool, str) and bool(subagent_tool.strip())
+    if has_subagent_tool:
+        tool_name, call_id = subagent_tool, metadata.get("call_id")
+    tool_owner = (
+        _tool_owner_llm(store, row, parent_row) if kind == "tool_call" or has_subagent_tool else None
+    )
     with payload_fields(store, row) as fields:
         schema = _field(store, fields, "tools_schema", offset, limit)
         schema["inherited_from_uri"] = None
-        if kind == "tool_call" and schema["text"] is None and tool_owner is not None:
+        if schema["text"] is None and tool_owner is not None:
             owner_ref = tool_owner["tools_schema_ref"]
             if owner_ref:
                 try:
@@ -898,16 +912,12 @@ def span_detail(store, row, offset, limit):
             )
         messages, response = _messages(store, fields, limit)
         tool_io = dict(
-            tool_name=row["tool_name"],
-            call_id=row["call_id"],
+            tool_name=tool_name,
+            call_id=call_id,
             is_error=meta["is_error"],
             error_type=row["error_type"],
             error_traceback=_bounded_value(fields.get("error_traceback"), offset, limit),
-            tool_definition=(
-                _extract_tool_definition(store, tool_owner, row["tool_name"], limit)
-                if kind == "tool_call"
-                else None
-            ),
+            tool_definition=_extract_tool_definition(store, tool_owner, tool_name, limit),
         )
         for key in ("raw_arguments", "raw_result"):
             tool_io[key] = _field(store, fields, key, offset, limit)
@@ -957,7 +967,7 @@ def span_detail(store, row, offset, limit):
         response_message=response,
         tool_io=tool_io,
         network_usage=network,
-        metadata=_decode_metadata(row["metadata_json"]),
+        metadata=metadata,
         extra=extra,
         annotations=annotation_rows(store, span_uri=row["uri"]),
         judge_references=judge_references(grades)[row["uri"]],

@@ -133,6 +133,8 @@ def is_supported_upload_file(rel: PurePosixPath) -> bool:
         return True
     if rel.name == ".workspace.json":
         return True
+    if (rel.name.endswith(".json.gz") or rel.suffix == ".json") and "requests" in rel.parts[:-1]:
+        return True
     if rel.suffix == ".body" and "responses" in rel.parts[:-1]:
         return True
     return False
@@ -169,23 +171,25 @@ def resolve_staged_upload(
         top_dir = next(iter(top_segments))
         return staging_root / top_dir, f"upload:{top_dir}"
 
-    if len(jsonl_files) == 1 and jsonl_files[0].parent == staging_root:
-        single = jsonl_files[0]
-        if source_format == "virgo" or (source_format == "auto" and is_virgo_session_file(single)):
-            if is_virgo_session_file(single):
-                session_id = read_virgo_session_id(single)
-                raw_name = (
-                    session_id
-                    if single.name == "session.jsonl" and session_id
-                    else single.stem
-                )
-                logical_dir = sanitize_trace_id(raw_name, "virgo-session")
-                dest_dir = norm_base / logical_dir
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                moved = dest_dir / "session.jsonl"
-                single.rename(moved)
-                return moved, f"upload:{single.name}"
-        return single, f"upload:{single.name}"
+    root_traces = [p for p in jsonl_files if p.parent == staging_root]
+    if len(root_traces) == 1 and all(
+        p.parent == staging_root or p.parent == staging_root / "subagents" for p in jsonl_files
+    ):
+        single = root_traces[0]
+        if source_format in ("auto", "virgo") and is_virgo_session_file(single):
+            session_id = read_virgo_session_id(single)
+            raw_name = session_id if single.name == "session.jsonl" and session_id else single.stem
+            logical_dir = sanitize_trace_id(raw_name, "virgo-session")
+            dest_dir = norm_base / (
+                logical_dir if logical_dir not in (".", "..") else "virgo-session"
+            )
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            moved = dest_dir / "session.jsonl"
+            for entry in staging_root.iterdir():
+                entry.rename(moved if entry == single else dest_dir / entry.name)
+            return moved, f"upload:{single.name}"
+        if len(jsonl_files) == 1:
+            return single, f"upload:{single.name}"
 
     if (
         source_format in ("auto", "virgo")

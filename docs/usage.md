@@ -493,7 +493,7 @@ Web Workbench 支持顶部栏一键切换**中文 / EN**（自动识别浏览器
 | `agenteval onboarding init --template {A\|B\|C} --out <dir>` | 拷贝代理 / Python 包装器 / HTTP 黑盒适配器模板 |
 | `agenteval proxy --upstream <url> ...` | 启动透明 SSE 反向代理，抓包并脱敏记录 `llm_call` |
 | `agenteval verify-adapter ...` | 四道门禁验收外部适配器或离线 UTP 轨迹 |
-| `agenteval ingest <path> ...` | 将 UTP JSONL 文件或目录导入本地账本（自动脱敏与建索引） |
+| `agenteval ingest <path> ...` | 将 UTP JSONL 或 Virgo 会话目录导入本地账本（自动脱敏与建索引） |
 | `agenteval run <manifest> ...` | 执行 YAML/JSON 评测清单（支持并发、隔离目录、多轮模拟、断点续跑） |
 | `agenteval judge <run_id> --rubric <file> ...` | 使用证据绑定 LLM Judge 对已落盘 Trial 评分 |
 | `agenteval summary <run_id>` | L0：查看通过率、置信区间、分位指标、Judge 开销与高频错误 |

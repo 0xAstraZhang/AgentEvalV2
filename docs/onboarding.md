@@ -142,18 +142,21 @@ agenteval verify-adapter --trace eval_adapter/probe.jsonl --sut-repo .
 
 ---
 
-## 6. 手动导入 UTP 轨迹（`agenteval ingest`）
+## 6. 手动导入轨迹（`agenteval ingest`）
 
-探针验收通过后，可将任意 UTP JSONL 文件或目录导入本地账本：
+探针验收通过后，可将任意 UTP JSONL 文件或目录导入本地账本；也支持直接导入 Virgo 会话目录（`session.jsonl` + `responses/*.body`，`--format auto` 默认自动识别）：
 
 ```bash
 agenteval ingest eval_adapter/probe.jsonl --store-dir eval_adapter/store
 
 # 导入整个目录（递归扫描 *.jsonl）或覆写 run_id：
 agenteval ingest eval_adapter/traces/ --store-dir eval_adapter/store --run-id imported-v1 --json
+
+# 直接导入 Virgo session 目录（单个会话目录或 workspace 会话集合目录）
+agenteval ingest ~/.virgo/sessions/<workspace-id> --store-dir .agenteval --format virgo
 ```
 
-常用选项：`--max-record-bytes`（单条最大字节数，默认 `16777216`）、`--redact-pattern`（可重复）、`--no-default-redaction`。入库时会自动完成敏感信息脱敏、大字段（> 32 KiB）内容寻址 Blob 剥离、FTS5 全文索引与 Trial 指标汇总。
+常用选项：`--format [auto|utp|virgo]`（默认 `auto`）、`--max-record-bytes`（单条最大字节数，默认 `16777216`）、`--redact-pattern`（可重复）、`--no-default-redaction`。入库时会自动完成敏感信息脱敏、大字段（> 32 KiB）内容寻址 Blob 剥离、FTS5 全文索引与 Trial 指标汇总。
 
 ---
 

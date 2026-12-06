@@ -9,6 +9,7 @@ import sqlite3
 from dataclasses import asdict
 from functools import wraps
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import click
 
@@ -52,6 +53,14 @@ def cli() -> None:
 )
 @click.option("--run-id", help="Import records under this run ID.")
 @click.option(
+    "--format",
+    "source_format",
+    type=click.Choice(["auto", "utp", "virgo"]),
+    default="auto",
+    show_default=True,
+    help="Input trace format.",
+)
+@click.option(
     "--max-record-bytes",
     type=click.IntRange(min=1),
     default=DEFAULT_MAX_RECORD_BYTES,
@@ -66,12 +75,15 @@ def ingest(
     path: Path,
     store_dir: Path,
     run_id: str | None,
+    source_format: str,
     max_record_bytes: int,
     redact_pattern: tuple[str, ...],
     no_default_redaction: bool,
     as_json: bool,
 ) -> None:
-    """Import a UTP JSONL file or a directory of trace files."""
+    """Import UTP JSONL traces or Virgo session directories into the ledger."""
+    from agenteval.importers.virgo import is_virgo_path, write_virgo_as_utp_dir
+
     config = RedactionConfig(
         enabled=bool(redact_pattern) or not no_default_redaction,
         custom_patterns=list(redact_pattern), use_default_patterns=not no_default_redaction
@@ -80,10 +92,24 @@ def ingest(
         config.header_names = ()
     try:
         redactor = Redactor(config)
+        use_virgo = source_format == "virgo" or (source_format == "auto" and is_virgo_path(path))
         with AgentEvalStore(store_dir) as store:
-            report = store.ingest_path(
-                path, redactor=redactor, max_record_bytes=max_record_bytes, run_id_override=run_id
-            )
+            if use_virgo:
+                with TemporaryDirectory() as tmp_dir:
+                    write_virgo_as_utp_dir(path, Path(tmp_dir), run_id=run_id)
+                    report = store.ingest_path(
+                        Path(tmp_dir),
+                        redactor=redactor,
+                        max_record_bytes=max_record_bytes,
+                        run_id_override=run_id,
+                    )
+            else:
+                report = store.ingest_path(
+                    path,
+                    redactor=redactor,
+                    max_record_bytes=max_record_bytes,
+                    run_id_override=run_id,
+                )
     except (ValueError, re.error, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
     counts = asdict(report)

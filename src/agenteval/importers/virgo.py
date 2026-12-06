@@ -51,30 +51,43 @@ def sanitize_trace_id(value: str, fallback: str = "trace") -> str:
     return cleaned or fallback
 
 
-def is_virgo_session_file(path: Path) -> bool:
-    """Return True when `path` begins with a Virgo session header record."""
+def _read_virgo_header(path: Path) -> dict[str, Any] | None:
     if not path.is_file():
-        return False
+        return None
     try:
         with path.open("rb") as stream:
             for _ in range(10):
                 raw = stream.readline(_MAX_PEEK_BYTES + 1)
-                if not raw:
-                    return False
-                if len(raw) > _MAX_PEEK_BYTES:
-                    return False
+                if not raw or len(raw) > _MAX_PEEK_BYTES:
+                    return None
                 stripped = raw.strip()
                 if not stripped:
                     continue
                 obj = json.loads(stripped.decode("utf-8"))
-                return (
+                if (
                     isinstance(obj, dict)
                     and obj.get("type") == "session"
                     and "record_type" not in obj
-                )
+                ):
+                    return obj
+                return None
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return False
-    return False
+        return None
+    return None
+
+
+def is_virgo_session_file(path: Path) -> bool:
+    """Return True when `path` begins with a Virgo session header record."""
+    return _read_virgo_header(path) is not None
+
+
+def read_virgo_session_id(path: Path) -> str | None:
+    """Read the session `id` from a Virgo session header if present."""
+    header = _read_virgo_header(path)
+    if header is None:
+        return None
+    raw_id = header.get("id")
+    return raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else None
 
 
 def is_virgo_path(path: Path) -> bool:
@@ -730,7 +743,11 @@ def _read_workspace_meta(path: Path) -> dict[str, Any]:
 
 
 def write_virgo_as_utp_dir(
-    source: Path, dest_dir: Path, *, run_id: str | None = None
+    source: Path,
+    dest_dir: Path,
+    *,
+    run_id: str | None = None,
+    source_label: str | None = None,
 ) -> tuple[str, list[Path]]:
     """Convert Virgo session(s) under `source` into per-trial UTP JSONL files in `dest_dir`."""
     sessions = discover_virgo_sessions(source)
@@ -746,7 +763,7 @@ def write_virgo_as_utp_dir(
             for k, v in {
                 "source_format": "virgo_session",
                 "cwd": ws_meta.get("cwd"),
-                "source_path": str(source.resolve()),
+                "source_path": source_label if source_label is not None else str(source.resolve()),
             }.items()
             if v is not None
         },

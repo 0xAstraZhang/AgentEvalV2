@@ -1,11 +1,13 @@
 """Local HTTP interface for the AgentEval ledger and analytics."""
 
+import re
 import sqlite3
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -19,6 +21,17 @@ from agenteval.analytics.attribution import (
     serialize_badcases,
 )
 from agenteval.analytics.stats import diff_runs, require_run, summarize_run
+from agenteval.importers import (
+    MAX_UPLOAD_BYTES,
+    MAX_UPLOAD_FILES,
+    IngestFormat,
+    build_redactor,
+    ingest_source,
+    is_supported_upload_file,
+    normalize_run_id,
+    resolve_staged_upload,
+    sanitize_upload_path,
+)
 from agenteval.protocol.utp import Outcome, canonical_json, parse_eval_uri
 from agenteval.storage import AgentEvalStore
 
@@ -111,6 +124,15 @@ class Badcases(BaseModel):
     tag: str | None = None
     max_turn_by_trial: dict[str, Offset] | None = None
     format: Literal["json", "jsonl", "yaml"] = "json"
+
+
+class IngestPathBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(min_length=1)
+    format: IngestFormat = "auto"
+    run_id: str | None = None
+    redact_patterns: list[str] = Field(default_factory=list)
+    use_default_redaction: bool = True
 
 
 def _create_calibration(store, grade_id, body):
@@ -387,6 +409,135 @@ def create_ui_app(
                 content=serialize_badcases(data, body.format),
                 cases=data["cases"],
             )
+
+    @app.post("/api/ingest/path")
+    def ingest_path_route(body: IngestPathBody):
+        raw_path = body.path.strip()
+        if not raw_path:
+            raise HTTPException(400, "Path is required")
+        try:
+            resolved_run_id = normalize_run_id(body.run_id, allow_blank=True)
+            redactor = build_redactor(
+                body.redact_patterns, use_default_redaction=body.use_default_redaction
+            )
+            target = Path(raw_path).expanduser()
+            with AgentEvalStore(store_dir) as store:
+                summary = ingest_source(
+                    store,
+                    target,
+                    source_format=body.format,
+                    run_id=resolved_run_id,
+                    redactor=redactor,
+                )
+        except PermissionError as exc:
+            raise HTTPException(403, f"Permission denied: {exc}") from exc
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except (ValueError, re.error, OSError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if summary.report.files == 0:
+            raise HTTPException(400, f"No .jsonl trace files found under {raw_path}")
+        return summary.to_api_dict()
+
+    @app.post("/api/ingest/upload")
+    def ingest_upload_route(
+        files: Annotated[list[UploadFile], File()],
+        relative_paths: Annotated[list[str] | None, Form()] = None,
+        format: Annotated[IngestFormat, Form()] = "auto",
+        run_id: Annotated[str | None, Form()] = None,
+        redact_patterns: Annotated[list[str] | None, Form()] = None,
+        use_default_redaction: Annotated[bool, Form()] = True,
+    ):
+        try:
+            if not files:
+                raise HTTPException(400, "No files uploaded")
+            if len(files) > MAX_UPLOAD_FILES:
+                raise HTTPException(
+                    413, f"Too many files uploaded (maximum {MAX_UPLOAD_FILES})"
+                )
+            if relative_paths is not None and len(relative_paths) != len(files):
+                raise HTTPException(400, "relative_paths length must match files length")
+
+            try:
+                resolved_run_id = normalize_run_id(run_id, allow_blank=True)
+                redactor = build_redactor(
+                    redact_patterns or (), use_default_redaction=use_default_redaction
+                )
+            except (ValueError, re.error) as exc:
+                raise HTTPException(400, str(exc)) from exc
+
+            with TemporaryDirectory() as tmp_dir:
+                tmp_root = Path(tmp_dir)
+                staging_root = tmp_root / "files"
+                staging_root.mkdir(parents=True, exist_ok=True)
+                staging_resolved = staging_root.resolve()
+                staged_paths: list[PurePosixPath] = []
+                seen_paths: set[PurePosixPath] = set()
+                skipped_files = 0
+                total_bytes = 0
+
+                for idx, upload in enumerate(files):
+                    raw_rel = (
+                        relative_paths[idx]
+                        if relative_paths is not None
+                        else (upload.filename or "")
+                    )
+                    try:
+                        rel = sanitize_upload_path(raw_rel)
+                    except ValueError as exc:
+                        raise HTTPException(400, str(exc)) from exc
+                    if not is_supported_upload_file(rel):
+                        skipped_files += 1
+                        continue
+                    if rel in seen_paths:
+                        raise HTTPException(400, f"Duplicate file path in upload: {rel.as_posix()}")
+                    seen_paths.add(rel)
+
+                    dest = (staging_root / Path(*rel.parts)).resolve()
+                    if not dest.is_relative_to(staging_resolved):
+                        raise HTTPException(400, f"Invalid upload path: {raw_rel}")
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with dest.open("wb") as out:
+                        while chunk := upload.file.read(65536):
+                            total_bytes += len(chunk)
+                            if total_bytes > MAX_UPLOAD_BYTES:
+                                raise HTTPException(
+                                    413,
+                                    f"Upload exceeds maximum size limit ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB)",
+                                )
+                            out.write(chunk)
+                    staged_paths.append(rel)
+
+                try:
+                    target, source_label = resolve_staged_upload(
+                        staging_root,
+                        staged_paths,
+                        source_format=format,
+                        normalized_root=tmp_root / "virgo",
+                    )
+                    with AgentEvalStore(store_dir) as store:
+                        summary = ingest_source(
+                            store,
+                            target,
+                            source_format=format,
+                            run_id=resolved_run_id,
+                            redactor=redactor,
+                            source_root=staging_root,
+                            source_prefix="upload",
+                            source_label=source_label,
+                            skipped_files=skipped_files,
+                        )
+                except sqlite3.IntegrityError as exc:
+                    raise HTTPException(409, str(exc)) from exc
+                except (ValueError, re.error, OSError) as exc:
+                    raise HTTPException(400, str(exc)) from exc
+                return summary.to_api_dict()
+        finally:
+            for upload in files:
+                try:
+                    upload.file.close()
+                except Exception:
+                    pass
 
     root = (static_dir if static_dir is not None else Path(__file__).parent / "static").resolve()
     assets = root / "assets"

@@ -81,6 +81,25 @@ class IngestReport:
     partial_trials: int = 0
 
 
+@dataclass(frozen=True)
+class IngestDiagnosticSummary:
+    source_path: str
+    line_number: int
+    severity: str
+    code: str
+    message: str
+    run_id: str | None = None
+    trial_id: str | None = None
+
+
+@dataclass
+class IngestResult:
+    report: IngestReport
+    run_ids: list[str]
+    trials: list[tuple[str, str]]
+    diagnostic_samples: list[IngestDiagnosticSummary]
+
+
 def _blob_fields(kind: str, payload: dict) -> Iterator[tuple[dict, str, str]]:
     for field, ref in _FIELDS.get(kind, ()):
         yield payload, field, ref
@@ -568,7 +587,26 @@ class AgentEvalStore:
         max_record_bytes: int = DEFAULT_MAX_RECORD_BYTES,
         run_id_override: str | None = None,
     ) -> IngestReport:
+        return self.ingest_path_detailed(
+            path,
+            redactor=redactor,
+            max_record_bytes=max_record_bytes,
+            run_id_override=run_id_override,
+        ).report
+
+    def ingest_path_detailed(
+        self,
+        path: Path,
+        *,
+        redactor: Redactor | None = None,
+        max_record_bytes: int = DEFAULT_MAX_RECORD_BYTES,
+        run_id_override: str | None = None,
+        source_root: Path | None = None,
+        source_prefix: str | None = None,
+        diagnostic_sample_limit: int = 25,
+    ) -> IngestResult:
         path = Path(path).resolve()
+        resolved_root = Path(source_root).resolve() if source_root is not None else None
         redactor = redactor or Redactor()
         if run_id_override is not None:
             RunMetaRecord(run_id=run_id_override)
@@ -581,8 +619,9 @@ class AgentEvalStore:
         else:
             raise ValueError("Expected a .jsonl file or a directory")
         report = IngestReport(files=len(paths))
-        touched = set()
-        runs = set()
+        touched: set[tuple[str, str]] = set()
+        runs: set[str] = set()
+        diagnostic_samples: list[IngestDiagnosticSummary] = []
 
         def touch(run, trial):
             if run not in runs:
@@ -601,9 +640,15 @@ class AgentEvalStore:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             for source in paths:
-                source_path = redactor.redact_text(str(source))
+                if source_prefix is not None and resolved_root is not None:
+                    rel = source.relative_to(resolved_root).as_posix()
+                    source_path = redactor.redact_text(rel)
+                    key_input = f"{source_prefix}:{rel}"
+                else:
+                    source_path = redactor.redact_text(str(source))
+                    key_input = str(source)
                 source_key = hashlib.sha256(
-                    canonical_json([str(source), run_id_override]).encode()
+                    canonical_json([key_input, run_id_override]).encode()
                 ).hexdigest()
                 previous = self.db.execute(
                     "SELECT DISTINCT run_id,trial_id FROM ingest_diagnostics WHERE source_key=? "
@@ -664,6 +709,7 @@ class AgentEvalStore:
                             self.db.execute("RELEASE record")
                     if run and trial:
                         touch(run, trial)
+                    safe_message = redactor.redact_text(diagnostic.message)
                     self.db.execute(
                         "INSERT INTO ingest_diagnostics(run_id,trial_id,source_path,source_key,"
                         "line_number,severity,code,message) VALUES (?,?,?,?,?,?,?,?)",
@@ -675,9 +721,21 @@ class AgentEvalStore:
                             number,
                             diagnostic.severity,
                             diagnostic.code,
-                            redactor.redact_text(diagnostic.message),
+                            safe_message,
                         ),
                     )
+                    if len(diagnostic_samples) < diagnostic_sample_limit:
+                        diagnostic_samples.append(
+                            IngestDiagnosticSummary(
+                                source_path=source_path,
+                                line_number=number,
+                                severity=diagnostic.severity,
+                                code=diagnostic.code,
+                                message=safe_message,
+                                run_id=run,
+                                trial_id=trial,
+                            )
+                        )
                     report.diagnostics += 1
             for run, trial in touched:
                 params = {"run": run, "trial": trial}
@@ -688,7 +746,12 @@ class AgentEvalStore:
                 ).fetchone()[0]
             report.trials = len(touched)
             self.db.execute("PRAGMA optimize")
-        return report
+        return IngestResult(
+            report=report,
+            run_ids=sorted(runs),
+            trials=sorted(touched),
+            diagnostic_samples=diagnostic_samples,
+        )
 
     def list_runs(self) -> list[dict]:
         return self._rows("SELECT * FROM runs ORDER BY run_id")

@@ -448,3 +448,44 @@ export interface TaskDiff {
     cand_spans: Span[]
   }[]
 }
+export type IngestFormat = 'auto' | 'utp' | 'virgo'
+export interface IngestPathInput {
+  path: string
+  format?: IngestFormat
+  run_id?: S
+  redact_patterns?: string[]
+  use_default_redaction?: boolean
+}
+export interface IngestUploadFile {
+  file: File
+  relativePath: string
+}
+export interface IngestUploadInput {
+  files: IngestUploadFile[]
+  format?: IngestFormat
+  run_id?: S
+  redact_patterns?: string[]
+  use_default_redaction?: boolean
+}
+export interface IngestDiagnosticSample {
+  source_path: string
+  line_number: number
+  severity: string
+  code: string
+  message: string
+  run_id: S
+  trial_id: S
+}
+export interface IngestResponse {
+  files: number
+  records: number
+  spans: number
+  diagnostics: number
+  trials: number
+  partial_trials: number
+  detected_format: 'utp' | 'virgo'
+  run_ids: string[]
+  imported_trials: { run_id: string; trial_id: string }[]
+  diagnostic_samples: IngestDiagnosticSample[]
+  skipped_files: number
+}

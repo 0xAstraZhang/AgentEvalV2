@@ -9,7 +9,6 @@ import sqlite3
 from dataclasses import asdict
 from functools import wraps
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import click
 
@@ -82,37 +81,22 @@ def ingest(
     as_json: bool,
 ) -> None:
     """Import UTP JSONL traces or Virgo session directories into the ledger."""
-    from agenteval.importers.virgo import is_virgo_path, write_virgo_as_utp_dir
+    from agenteval.importers import build_redactor, ingest_source
 
-    config = RedactionConfig(
-        enabled=bool(redact_pattern) or not no_default_redaction,
-        custom_patterns=list(redact_pattern), use_default_patterns=not no_default_redaction
-    )
-    if no_default_redaction:
-        config.header_names = ()
     try:
-        redactor = Redactor(config)
-        use_virgo = source_format == "virgo" or (source_format == "auto" and is_virgo_path(path))
+        redactor = build_redactor(redact_pattern, use_default_redaction=not no_default_redaction)
         with AgentEvalStore(store_dir) as store:
-            if use_virgo:
-                with TemporaryDirectory() as tmp_dir:
-                    write_virgo_as_utp_dir(path, Path(tmp_dir), run_id=run_id)
-                    report = store.ingest_path(
-                        Path(tmp_dir),
-                        redactor=redactor,
-                        max_record_bytes=max_record_bytes,
-                        run_id_override=run_id,
-                    )
-            else:
-                report = store.ingest_path(
-                    path,
-                    redactor=redactor,
-                    max_record_bytes=max_record_bytes,
-                    run_id_override=run_id,
-                )
+            summary = ingest_source(
+                store,
+                path,
+                source_format=source_format,
+                run_id=run_id,
+                redactor=redactor,
+                max_record_bytes=max_record_bytes,
+            )
     except (ValueError, re.error, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
-    counts = asdict(report)
+    counts = asdict(summary.report)
     click.echo(json.dumps(counts) if as_json else " ".join(f"{k}={v}" for k, v in counts.items()))
 
 

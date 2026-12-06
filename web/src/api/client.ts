@@ -1,7 +1,7 @@
 import type {
   Annotation, AttributionPack, BadcaseExport, BadcaseInput, BlobPage, Calibration, CalibrationInput,
-  EditAnnotation, Grade, NewAnnotation, PackQuery, RunDiff, RunItem, SpanDetail, SummaryResponse,
-  TaskDiff, TaskRow, TrialFilters, TrialsResponse, Waterfall,
+  EditAnnotation, Grade, IngestPathInput, IngestResponse, IngestUploadInput, NewAnnotation, PackQuery,
+  RunDiff, RunItem, SpanDetail, SummaryResponse, TaskDiff, TaskRow, TrialFilters, TrialsResponse, Waterfall,
 } from './types'
 
 const id = encodeURIComponent
@@ -63,4 +63,21 @@ export const api = {
   exportBadcases: (body: BadcaseInput, signal?: AbortSignal) => request<BadcaseExport>('/api/badcases/export', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal,
   }),
+  ingestPath: (body: IngestPathInput) => write<IngestResponse>('POST', '/api/ingest/path', body),
+  ingestUpload: (input: IngestUploadInput) => {
+    const form = new FormData()
+    for (const item of input.files) {
+      form.append('files', item.file, item.file.name)
+      form.append('relative_paths', item.relativePath)
+    }
+    if (input.format) form.append('format', input.format)
+    if (input.run_id && input.run_id.trim()) form.append('run_id', input.run_id.trim())
+    if (input.use_default_redaction !== undefined) {
+      form.append('use_default_redaction', String(input.use_default_redaction))
+    }
+    for (const pattern of input.redact_patterns ?? []) {
+      if (pattern) form.append('redact_patterns', pattern)
+    }
+    return request<IngestResponse>('/api/ingest/upload', { method: 'POST', body: form })
+  },
 }

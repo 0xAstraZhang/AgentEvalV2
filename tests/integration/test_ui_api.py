@@ -20,6 +20,7 @@ from agenteval.protocol import (
     TrialStartRecord,
     format_span_uri,
 )
+from agenteval.protocol.redaction import MASK
 from agenteval.storage import AgentEvalStore
 from agenteval.storage.blobs import BlobStore
 from agenteval.ui import create_ui_app
@@ -1052,3 +1053,362 @@ def test_packaged_workbench_serves_compiled_entry_and_assets(tmp_path, monkeypat
             assert response.content == static.joinpath(asset.lstrip("/")).read_bytes()
             mime = response.headers["content-type"]
             assert ("javascript" if asset.endswith(".js") else "text/css") in mime
+
+
+def _utp_lines(*records: dict | str) -> bytes:
+    return ("\n".join(r if isinstance(r, str) else json.dumps(r) for r in records) + "\n").encode(
+        "utf-8"
+    )
+
+
+def _virgo_session_lines(session_id: str, prompt: str, attempt_id: str = "att1") -> bytes:
+    records = [
+        {
+            "type": "session",
+            "version": 1,
+            "id": session_id,
+            "cwd": "/tmp/ws",
+            "timestamp": "2026-12-06T16:21:00",
+        },
+        {
+            "type": "custom",
+            "id": "r1",
+            "parent_id": None,
+            "timestamp": "2026-12-06T16:21:00",
+            "kind": "transcript_run_start",
+            "data": {"agent": "main"},
+        },
+        {
+            "type": "message",
+            "id": "u1",
+            "parent_id": "r1",
+            "timestamp": "2026-12-06T16:21:00",
+            "message": {"role": "user", "content": prompt, "timestamp": 1796545260.0},
+        },
+        {
+            "type": "custom",
+            "id": "a1s",
+            "parent_id": "u1",
+            "timestamp": "2026-12-06T16:21:00",
+            "kind": "model_attempt_start",
+            "data": {
+                "model_call_id": "mc1",
+                "attempt": 1,
+                "attempt_id": attempt_id,
+                "model": "demo-virgo",
+                "provider": "openai",
+                "api": "openai",
+            },
+        },
+        {
+            "type": "custom",
+            "id": "a1e",
+            "parent_id": "a1s",
+            "timestamp": "2026-12-06T16:21:02",
+            "kind": "model_attempt_end",
+            "data": {
+                "model_call_id": "mc1",
+                "attempt": 1,
+                "attempt_id": attempt_id,
+                "stop_reason": "stop",
+                "error_kind": None,
+            },
+        },
+        {
+            "type": "message",
+            "id": "m1",
+            "parent_id": "a1e",
+            "timestamp": "2026-12-06T16:21:02",
+            "message": {
+                "role": "assistant",
+                "model": "demo-virgo",
+                "timestamp": 1796545260.5,
+                "stop_reason": "stop",
+                "usage": {"input": 50, "output": 15, "cache_read": 100, "cache_write": 0},
+                "content": [{"type": "text", "text": "Done."}],
+            },
+        },
+        {
+            "type": "custom",
+            "id": "re1",
+            "parent_id": "m1",
+            "timestamp": "2026-12-06T16:21:02",
+            "kind": "transcript_run_end",
+            "data": {"agent": "main"},
+        },
+    ]
+    return _utp_lines(*records)
+
+
+def test_ui_ingest_upload_utp_diagnostics_redaction_and_reupload(tmp_path):
+    store_dir = tmp_path / "ledger"
+    with TestClient(create_ui_app(store_dir)) as client:
+        assert fetch(client, "/api/runs")["runs"] == []
+
+        broken = _utp_lines(
+            {
+                "record_type": "trial_start",
+                "run_id": "upload-run",
+                "trial_id": "t1",
+                "task_id": "task-1",
+                "input_payload": {"prompt": "secret sk-ant-abcdefgh1234 INTERNAL-999"},
+            },
+            "{not valid json",
+            {
+                "record_type": "span",
+                "run_id": "upload-run",
+                "trial_id": "t1",
+                "turn_idx": 0,
+                "span_id": "s1",
+                "span_type": "llm_call",
+                "payload": {
+                    "model": "demo",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "response_message": {"role": "assistant", "content": "world"},
+                    "input_tokens": 10,
+                    "output_tokens": 5,
+                },
+            },
+            {
+                "record_type": "trial_end",
+                "run_id": "upload-run",
+                "trial_id": "t1",
+                "outcome": "PASS",
+                "final_output": "ok",
+            },
+        )
+        r = client.post(
+            "/api/ingest/upload",
+            files=[("files", ("trace.jsonl", broken, "application/x-ndjson"))],
+            data={
+                "relative_paths": ["trace.jsonl"],
+                "format": "auto",
+                "redact_patterns": ["INTERNAL-[0-9]+"],
+                "use_default_redaction": "true",
+            },
+        )
+        assert r.status_code == 200, r.text
+        res = r.json()
+        assert res["detected_format"] == "utp"
+        assert (res["files"], res["records"], res["spans"], res["trials"]) == (1, 3, 1, 1)
+        assert (res["diagnostics"], res["partial_trials"]) == (1, 1)
+        assert res["run_ids"] == ["upload-run"]
+        assert res["imported_trials"] == [{"run_id": "upload-run", "trial_id": "t1"}]
+        assert len(res["diagnostic_samples"]) == 1
+        diag = res["diagnostic_samples"][0]
+        assert diag["source_path"] == "trace.jsonl"
+        assert diag["line_number"] == 2 and diag["code"] == "MALFORMED_JSON"
+
+        wf = fetch(client, "/api/runs/upload-run/trials/t1/waterfall")
+        assert wf["trial"]["partial"] is True
+        assert wf["trial"]["input_payload"]["prompt"] == f"secret {MASK} {MASK}"
+
+        # Re-uploading a fixed file with the same relative path clears the old diagnostic.
+        fixed = _utp_lines(
+            {
+                "record_type": "trial_start",
+                "run_id": "upload-run",
+                "trial_id": "t1",
+                "task_id": "task-1",
+                "input_payload": {"prompt": "clean"},
+            },
+            {
+                "record_type": "trial_end",
+                "run_id": "upload-run",
+                "trial_id": "t1",
+                "outcome": "PASS",
+                "final_output": "ok",
+            },
+        )
+        r2 = client.post(
+            "/api/ingest/upload",
+            files=[("files", ("trace.jsonl", fixed, "application/x-ndjson"))],
+            data={"relative_paths": ["trace.jsonl"], "format": "utp"},
+        )
+        assert r2.status_code == 200, r2.text
+        assert r2.json()["diagnostics"] == 0 and r2.json()["partial_trials"] == 0
+        assert fetch(client, "/api/runs/upload-run/trials/t1/waterfall")["trial"]["partial"] is False
+
+        # Run ID override places uploaded records under the requested run.
+        r3 = client.post(
+            "/api/ingest/upload",
+            files=[("files", ("trace.jsonl", fixed, "application/x-ndjson"))],
+            data={"relative_paths": ["trace.jsonl"], "run_id": "override-run"},
+        )
+        assert r3.status_code == 200, r3.text
+        assert r3.json()["run_ids"] == ["override-run"]
+        assert [run["run_id"] for run in fetch(client, "/api/runs")["runs"]] == [
+            "override-run",
+            "upload-run",
+        ]
+
+
+def test_ui_ingest_upload_virgo_single_and_workspace_folder(tmp_path):
+    store_dir = tmp_path / "ledger"
+    with TestClient(create_ui_app(store_dir)) as client:
+        # 1) Single bare Virgo session.jsonl without run_id derives clean IDs from header.
+        single = _virgo_session_lines("solo-session-42", "check virgo upload")
+        r1 = client.post(
+            "/api/ingest/upload",
+            files=[("files", ("session.jsonl", single, "application/x-ndjson"))],
+            data={"relative_paths": ["session.jsonl"], "format": "auto"},
+        )
+        assert r1.status_code == 200, r1.text
+        body1 = r1.json()
+        assert body1["detected_format"] == "virgo"
+        assert body1["run_ids"] == ["solo-session-42"]
+        assert body1["imported_trials"] == [
+            {"run_id": "solo-session-42", "trial_id": "solo-session-42"}
+        ]
+        summary1 = fetch(client, "/api/runs/solo-session-42/summary")
+        assert summary1["run"]["metadata"]["source_path"] == "upload:session.jsonl"
+
+        # 2) Full Virgo workspace folder with .workspace.json, responses/*.body, and ignored .DS_Store.
+        sse_chunk = {
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "model": "demo-virgo",
+            "choices": [{"index": 0, "delta": {"content": "Done."}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 150,
+                "completion_tokens": 15,
+                "prompt_tokens_details": {"cached_tokens": 100},
+                "completion_tokens_details": {"reasoning_tokens": 7},
+            },
+        }
+        sse_body = f"data: {json.dumps(sse_chunk)}\n\ndata: [DONE]\n".encode()
+        ws_meta = json.dumps({"version": 1, "cwd": "/tmp/ws", "created_at": 1796545254.0}).encode()
+        r2 = client.post(
+            "/api/ingest/upload",
+            files=[
+                ("files", (".DS_Store", b"junk", "application/octet-stream")),
+                ("files", (".workspace.json", ws_meta, "application/json")),
+                ("files", ("session.jsonl", _virgo_session_lines("ws-s1", "hello"), "text/plain")),
+                ("files", ("att1.1.body", sse_body, "text/plain")),
+            ],
+            data={
+                "relative_paths": [
+                    "demo-virgo-ws/.DS_Store",
+                    "demo-virgo-ws/.workspace.json",
+                    "demo-virgo-ws/20261206-162054_ws1/session.jsonl",
+                    "demo-virgo-ws/20261206-162054_ws1/responses/att1.1.body",
+                ],
+                "format": "auto",
+            },
+        )
+        assert r2.status_code == 200, r2.text
+        body2 = r2.json()
+        assert body2["detected_format"] == "virgo"
+        assert body2["skipped_files"] == 1
+        assert body2["run_ids"] == ["demo-virgo-ws"]
+        assert body2["imported_trials"] == [
+            {"run_id": "demo-virgo-ws", "trial_id": "20261206-162054_ws1"}
+        ]
+        summary2 = fetch(client, "/api/runs/demo-virgo-ws/summary")
+        assert summary2["run"]["metadata"]["source_path"] == "upload:demo-virgo-ws"
+        wf2 = fetch(client, "/api/runs/demo-virgo-ws/trials/20261206-162054_ws1/waterfall")
+        assert wf2["trial"]["total_reasoning_tokens"] == 7
+
+
+def test_ui_ingest_local_path_and_security_validation(tmp_path):
+    store_dir = tmp_path / "ledger"
+    utp_file = tmp_path / "local.jsonl"
+    utp_file.write_bytes(
+        _utp_lines(
+            {
+                "record_type": "trial_start",
+                "run_id": "disk-run",
+                "trial_id": "disk-t1",
+                "task_id": "disk-task",
+            },
+            {
+                "record_type": "trial_end",
+                "run_id": "disk-run",
+                "trial_id": "disk-t1",
+                "outcome": "FAIL",
+                "final_output": "nope",
+            },
+        )
+    )
+    virgo_dir = tmp_path / "virgo-local"
+    (virgo_dir / "session-a").mkdir(parents=True)
+    (virgo_dir / "session-a" / "session.jsonl").write_bytes(_virgo_session_lines("sa", "hi"))
+    empty_dir = tmp_path / "empty-dir"
+    empty_dir.mkdir()
+
+    with TestClient(create_ui_app(store_dir)) as client:
+        r_utp = client.post("/api/ingest/path", json={"path": str(utp_file)})
+        assert r_utp.status_code == 200, r_utp.text
+        assert r_utp.json()["detected_format"] == "utp"
+        assert r_utp.json()["run_ids"] == ["disk-run"]
+
+        r_virgo = client.post(
+            "/api/ingest/path",
+            json={"path": str(virgo_dir), "format": "virgo", "run_id": "local-virgo"},
+        )
+        assert r_virgo.status_code == 200, r_virgo.text
+        assert r_virgo.json()["detected_format"] == "virgo"
+        assert r_virgo.json()["run_ids"] == ["local-virgo"]
+
+        # Error cases for local path ingest
+        for payload in (
+            {"path": str(tmp_path / "missing.jsonl")},
+            {"path": str(empty_dir)},
+            {"path": str(utp_file), "run_id": "bad run/id"},
+            {"path": str(utp_file), "format": "virgo"},
+            {"path": str(utp_file), "redact_patterns": ["[unclosed"]},
+        ):
+            assert client.post("/api/ingest/path", json=payload).status_code == 400
+
+        # Error / security cases for file upload ingest
+        utp_bytes = utp_file.read_bytes()
+        for rel in ("../escape.jsonl", "/abs/trace.jsonl", "a/../../b.jsonl"):
+            resp = client.post(
+                "/api/ingest/upload",
+                files=[("files", ("x.jsonl", utp_bytes, "text/plain"))],
+                data={"relative_paths": [rel]},
+            )
+            assert resp.status_code == 400
+
+        # Non-jsonl upload only
+        resp_non_jsonl = client.post(
+            "/api/ingest/upload",
+            files=[("files", ("notes.txt", b"hello", "text/plain"))],
+            data={"relative_paths": ["notes.txt"]},
+        )
+        assert resp_non_jsonl.status_code == 400
+
+        # Duplicate relative path
+        resp_dup = client.post(
+            "/api/ingest/upload",
+            files=[
+                ("files", ("a.jsonl", utp_bytes, "text/plain")),
+                ("files", ("a.jsonl", utp_bytes, "text/plain")),
+            ],
+            data={"relative_paths": ["dir/a.jsonl", "dir/a.jsonl"]},
+        )
+        assert resp_dup.status_code == 400
+
+        # Mismatched relative_paths count
+        resp_mismatch = client.post(
+            "/api/ingest/upload",
+            files=[("files", ("a.jsonl", utp_bytes, "text/plain"))],
+            data={"relative_paths": ["a.jsonl", "b.jsonl"]},
+        )
+        assert resp_mismatch.status_code == 400
+
+        # Invalid run_id on upload
+        resp_bad_run = client.post(
+            "/api/ingest/upload",
+            files=[("files", ("a.jsonl", utp_bytes, "text/plain"))],
+            data={"relative_paths": ["a.jsonl"], "run_id": "has space"},
+        )
+        assert resp_bad_run.status_code == 400
+
+        # Forced Virgo format on non-Virgo file
+        resp_bad_fmt = client.post(
+            "/api/ingest/upload",
+            files=[("files", ("a.jsonl", utp_bytes, "text/plain"))],
+            data={"relative_paths": ["a.jsonl"], "format": "virgo"},
+        )
+        assert resp_bad_fmt.status_code == 400

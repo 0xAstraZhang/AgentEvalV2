@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
-import { ChevronRight, Download, RefreshCw } from 'lucide-react'
+import { ChevronRight, Download, RefreshCw, Upload } from 'lucide-react'
 import { api } from './api/client'
 import RunDashboard from './components/RunDashboard'
 import SideBySideDiff from './components/SideBySideDiff'
+import TraceImportModal from './components/TraceImportModal'
 import TrajectoryReader from './components/TrajectoryReader'
 import { CopyButton, Notice, useLoad, type OpenReader } from './components/shared'
 import { useI18n, type Locale } from './i18n'
@@ -72,6 +73,40 @@ export default function App() {
   }
 
   const [revision, setRevision] = useState(0)
+  const [importing, setImporting] = useState(false)
+
+  function handleImported() {
+    runs.retry()
+    setRevision(v => v + 1)
+  }
+
+  function openImportedRun(runId: string) {
+    setImporting(false)
+    navigate({
+      run: runId,
+      view: 'dashboard',
+      cand: null,
+      task: null,
+      category: null,
+      readerRun: null,
+      trial: null,
+      span: null,
+    })
+  }
+
+  function openImportedTrial(runId: string, trialId: string) {
+    setImporting(false)
+    navigate({
+      run: runId,
+      view: 'dashboard',
+      cand: null,
+      task: null,
+      category: null,
+      readerRun: runId,
+      trial: trialId,
+      span: null,
+    })
+  }
 
   return (
     <div className="app">
@@ -138,6 +173,13 @@ export default function App() {
                 ))}
               </select>
             </label>
+            <button type="button" className="compact" onClick={() => setImporting(true)}>
+              <Upload size={14} />
+              <span>
+                {m.topbar.importTraces}
+                <span className="export-label-extra">{m.topbar.importTracesExtra}</span>
+              </span>
+            </button>
             <a
               className={'btn compact ' + (!items.length ? 'disabled' : '')}
               aria-disabled={!items.length}
@@ -175,7 +217,11 @@ export default function App() {
         {!runs.data ? (
           <Notice {...runs} loading={m.topbar.openingLedger} />
         ) : !items.length ? (
-          <EmptyStore retry={runs.retry} storeDir={health.data?.store_dir} />
+          <EmptyStore
+            retry={runs.retry}
+            storeDir={health.data?.store_dir}
+            onImport={() => setImporting(true)}
+          />
         ) : (
           <>
             {!diff && (
@@ -209,11 +255,28 @@ export default function App() {
           </>
         )}
       </main>
+
+      {importing && (
+        <TraceImportModal
+          onClose={() => setImporting(false)}
+          onImported={handleImported}
+          onOpenRun={openImportedRun}
+          onOpenTrial={openImportedTrial}
+        />
+      )}
     </div>
   )
 }
 
-function EmptyStore({ retry, storeDir }: { retry: () => void; storeDir?: string }) {
+function EmptyStore({
+  retry,
+  storeDir,
+  onImport,
+}: {
+  retry: () => void
+  storeDir?: string
+  onImport: () => void
+}) {
   const { m } = useI18n()
   const cmd = 'agenteval ingest path/to/traces.jsonl'
   return (
@@ -231,14 +294,21 @@ function EmptyStore({ retry, storeDir }: { retry: () => void; storeDir?: string 
       <section className="sheet empty-store">
         <h2>{m.emptyStore.title}</h2>
         <p>{m.emptyStore.description}</p>
+        <div className="form-actions">
+          <button type="button" className="primary" onClick={onImport}>
+            <Upload size={14} />
+            {m.emptyStore.importAction}
+          </button>
+          <button type="button" onClick={retry}>
+            <RefreshCw size={14} />
+            {m.emptyStore.refresh}
+          </button>
+        </div>
+        <p className="muted empty-store-sub">{m.emptyStore.orUseCli}</p>
         <div className="command-box">
           <code>{cmd}</code>
           <CopyButton value={cmd} />
         </div>
-        <button type="button" className="primary" onClick={retry}>
-          <RefreshCw size={14} />
-          {m.emptyStore.refresh}
-        </button>
       </section>
     </>
   )

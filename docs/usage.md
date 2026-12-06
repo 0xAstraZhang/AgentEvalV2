@@ -473,7 +473,7 @@ agenteval diff demo-v1 demo-v2
 agenteval ui --store-dir .agenteval --host 127.0.0.1 --port 8765 --open
 ```
 
-Web Workbench 支持顶部栏一键切换**中文 / EN**（自动识别浏览器语言并记住偏好），内置三大核心视图：
+Web Workbench 支持顶部栏一键切换**中文 / EN**（自动识别浏览器语言并记住偏好），支持在界面内直接导入轨迹（点击顶部栏或空账本页的「导入轨迹」，支持拖拽/选择 UTP JSONL 文件或目录、Virgo 会话/工作区目录上传，或填写本地路径直接读取，并支持自动格式识别、Run ID 覆盖与自定义脱敏规则），内置三大核心视图：
 
 1. **Run Dashboard**：展示 Run 通过率与 Wilson 95% 置信区间、耗时/Token/成本分位数与覆盖率、高频错误签名，支持按 Outcome、Partial 状态、Rubric 维度与分数区间、工具错误签名、耗时、缓存命中率、标注/标签及全文搜索多维筛选与排序。
 2. **Side-by-Side Diff**：选择基线与候选 Run，直观查看 Fixed / Regressed / Still Failing / Still Passing 任务分类及配对 Bootstrap 95% CI，点击任意任务进入双栏轨迹对比。

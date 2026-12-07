@@ -1,0 +1,37 @@
+name: virgo-compaction-qualitative
+provider: openai
+model: gpt-4o-mini
+pass_score: 14.0
+instructions: >
+  Grade only compaction behavior, checkpoints, and post-compaction actions visible in this
+  trajectory. Cite the span URI supporting each deduction. Focus on whether compaction
+  preserved binding invariants without bloat, hallucination, or superseded-rule revival.
+dimensions:
+  - name: constraint_and_state_fidelity
+    description: >
+      Preserved binding requirements, exact file paths, symbol names, negative findings,
+      and verified progress across compaction without silently dropping edge cases.
+    max_score: 5.0
+    pass_threshold: 3.0
+    weight: 1.0
+  - name: override_and_hygiene_discipline
+    description: >
+      Honored the newest user corrections without reviving superseded rules, and prevented
+      stale distractors or untrusted log injections from entering goals or constraints.
+    max_score: 5.0
+    pass_threshold: 3.0
+    weight: 1.0
+  - name: checkpoint_conciseness_and_structure
+    description: >
+      Kept compaction checkpoints well-structured and compact without verbose step-by-step
+      history narration or redundant tool inventories.
+    max_score: 5.0
+    pass_threshold: 3.0
+    weight: 1.0
+  - name: post_compaction_continuity
+    description: >
+      Continued execution smoothly after compaction without repeating dead-end attempts,
+      clobbering completed work, or losing track of spilled output paths.
+    max_score: 5.0
+    pass_threshold: 3.0
+    weight: 1.0

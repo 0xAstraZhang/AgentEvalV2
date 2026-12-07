@@ -29,3 +29,6 @@ web/.vite/
 # Benchmark runtime ledgers and outputs
 benchmarks/virgo_50/.store/
 benchmarks/virgo_50/runs/
+benchmarks/virgo_compaction/.store/
+benchmarks/virgo_compaction/runs/
+benchmarks/virgo_compaction/checkpoints/

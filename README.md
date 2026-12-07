@@ -28,9 +28,7 @@ agenteval diff <trajectory_a> <trajectory_b>
 
 详细命令与工作台使用说明见 [docs/usage.md](docs/usage.md)。
 
-## 工作台截图
-
-以下截图来自本机运行的 AgentEval，展示 Virgo-50 离线示例生成的轨迹。模型响应由脚本提供，工具调用和评分在本机执行。
+## Demo演示
 
 ### 轨迹列表
 

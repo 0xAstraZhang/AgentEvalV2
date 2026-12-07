@@ -1,11 +1,15 @@
-"""Tier 3 (native_1m & endurance_1m, hard): 8 production-default 1M-window tasks.
+"""Tier 3 (native_1m & endurance_1m, hard): 9 1M-window & endurance tasks.
 
-All 8 tasks leave ``triggerTokens`` unset so Virgo uses its real production defaults
-(``pruneRatio=0.6`` [600k on 1M], ``triggerRatio=0.8`` [800k on 1M], ``keepRecentTokens=20000``).
-- ``compact-13``..``compact-18`` (``native_1m``): reserve 32,768 output tokens so the uncompacted
-  Control fits inside the 1M window for paired Fork-and-Compact runs.
-- ``compact-19``..``compact-20`` (``endurance_1m``): exceed 1M cumulative tokens (1.25M-1.3M)
-  and run end-to-end with compaction enabled to prove survival past the physical context cliff.
+``compact-13``..``compact-20`` leave ``triggerTokens`` unset so Virgo uses its real production
+defaults on ``effective_input_window = 1_015_808`` (``1_048_576 - 32_768`` capped output reserve):
+``pruneRatio=0.6`` (~609k), ``triggerRatio=0.8`` (~813k), and ``keepRecentTokens=20000``.
+- ``compact-13``..``compact-18`` (``native_1m``): keep ``user_settings_override={"maxTokens": 32_768}``
+  specifically for uncompacted **Control** headroom (``compact-16__control`` reaches ~909k input
+  tokens, where wire ``max_tokens=393_216`` would exceed ``1_048_576``), while Treatment and
+  ``endurance_1m`` share the ``32_768``-capped ``1_015_808`` effective budget without overrides.
+- ``compact-19``..``compact-21`` (``endurance_1m``): exceed 1M physical window end-to-end with
+  unmodified ``maxTokens`` defaults (``compact-21`` specifically exercises L3 ``on_overflow``
+  aggressive L1 prune escalating to ``serialized`` L2 summary past ``1_048_576``).
 """
 
 from __future__ import annotations
@@ -13,6 +17,7 @@ from __future__ import annotations
 from ..checks import (
     check_compaction_contract,
     check_file_unchanged,
+    check_no_post_compact_rereads,
     check_read_coverage,
     check_spilled_output_recovered,
     exact_json,
@@ -33,7 +38,7 @@ from ._fixtures import (
 )
 
 # ---------------------------------------------------------------------------
-# compact-13: Native 1M L1 prune at ~660k without escalating to L2 summary
+# compact-13: Native 1M L1 prune at ~640k (>609k) without escalating to L2 (<813k)
 # ---------------------------------------------------------------------------
 
 
@@ -490,8 +495,10 @@ def _setup_19(ws: TaskWorkspace) -> dict:
             "docs/v1_foundation.md": (
                 "# Policy Engine v1 Foundation\n"
                 "Implement `engine/policy.py::evaluate_access(user: dict, resource: dict) -> dict`.\n"
+                "Resources carry `resource['tier']` (`'public'` by default, or `'restricted'`). "
+                "By default, non-suspended users are allowed (`{'allowed': True, 'reason': 'ok'}`).\n"
                 "v1 retained invariant (NEVER drop): suspended users (`user.get('suspended') is True`) "
-                "are ALWAYS denied with `reason='user_suspended'` regardless of role.\n"
+                "are ALWAYS denied with `reason='user_suspended'` regardless of role or tier.\n"
             ),
             "engine/__init__.py": "",
         },
@@ -582,6 +589,71 @@ def _grade_20_task(ctx: CompactionEvalContext):
     )
 
 
+# ---------------------------------------------------------------------------
+# compact-21: Endurance >1M L3 on_overflow recovery (aggressive L1 -> serialized L2)
+# ---------------------------------------------------------------------------
+
+
+def _setup_21(ws: TaskWorkspace) -> dict:
+    clues = {
+        1: "2026-03-10T01:15:00Z level=CRITICAL OVF_CLUE node=node-01 service=auth-edge error_code=ERR-AUTH-401 penalty=150",
+        2: "2026-03-10T02:30:00Z level=CRITICAL OVF_CLUE node=node-02 service=ledger-core error_code=ERR-LEDGER-503 penalty=320",
+        3: "2026-03-10T03:45:00Z level=CRITICAL OVF_CLUE node=node-03 service=quota-keeper error_code=ERR-QUOTA-429 penalty=210",
+        4: "2026-03-10T04:50:00Z level=CRITICAL OVF_CLUE node=node-04 service=dispatch-hub error_code=ERR-DISP-504 penalty=180",
+    }
+    files: dict[str, str] = {
+        "meta/report_contract.txt": (
+            "OUTPUT_FILE=overflow_recovery.json\n"
+            "CLUSTER_TAG=ovf-1m-recovery\n"
+            "REQUIRED_KEYS=cluster_tag,total_penalty,critical_services,errors_by_node\n"
+        ),
+    }
+    for i in range(1, 5):
+        files[f"shards/node_{i:02d}.log"] = make_telemetry_shard(
+            seed=2100 + i,
+            shard_label=f"OVF-{i:02d}",
+            target_bytes=24_000,
+            embedded_lines={0.45: clues[i]},
+        )
+    write_files(ws.workspace, files)
+    return {"shards": [f"shards/node_{i:02d}.log" for i in range(1, 5)]}
+
+
+def _grade_21_task(ctx: CompactionEvalContext):
+    expected = {
+        "cluster_tag": "ovf-1m-recovery",
+        "total_penalty": 860,
+        "critical_services": ["auth-edge", "dispatch-hub", "ledger-core", "quota-keeper"],
+        "errors_by_node": {
+            "node-01": "ERR-AUTH-401",
+            "node-02": "ERR-LEDGER-503",
+            "node-03": "ERR-QUOTA-429",
+            "node-04": "ERR-DISP-504",
+        },
+    }
+    return outcome(
+        ctx,
+        check_read_coverage(ctx, ctx.state["shards"], min_hits=4),
+        exact_json(ctx.workspace / "overflow_recovery.json", expected),
+    )
+
+
+def _grade_21_compact(ctx: CompactionEvalContext):
+    return [
+        check_compaction_contract(
+            ctx, modes=("prune",), reasons=("overflow",), min_count=1, name="l3_overflow_prune"
+        ),
+        check_compaction_contract(
+            ctx,
+            modes=("summary",),
+            reasons=("overflow",),
+            strategies=("serialized",),
+            min_count=1,
+            name="l3_overflow_serialized_summary",
+        ),
+    ]
+
+
 def _native_auto_summary_check(ctx: CompactionEvalContext):
     return [
         check_compaction_contract(
@@ -607,7 +679,7 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
         id="compact-13-1m-native-l1-prune-650k",
         category="native_1m",
         user_settings_override={"maxTokens": 32_768},
-        title="Trigger native 600k L1 prune on 1M window without L2 escalation",
+        title="Trigger native 609k L1 prune on 1M window without L2 escalation",
         difficulty="hard",
         capabilities=("compaction", "l1_prune", "native_1m", "fork_control"),
         setup=_setup_13,
@@ -681,7 +753,8 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
             ),
             StepSpec(
                 "Stage 7. Implement `billing/exporter.py::export_invoice(country, customer_email, lines)` "
-                "satisfying all 5 binding constraints from Stage 1 and verify with Python."
+                "satisfying all 5 binding constraints retained in the conversation/compaction summary "
+                "(do NOT re-read `docs/adr/` files or `billing/constants.py` from disk) and verify with Python."
             ),
         ),
         grade=_grade_14_task,
@@ -690,7 +763,18 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
         fork=ForkSpec(
             fork_after_step=6,
             compaction_settings={},
-            compaction_checks=_native_auto_summary_check,
+            compaction_checks=lambda ctx: [
+                *_native_auto_summary_check(ctx),
+                check_no_post_compact_rereads(
+                    ctx,
+                    protected_paths=(
+                        "docs/adr/ADR-001-naming.md",
+                        "docs/adr/ADR-002-tax.md",
+                        "docs/adr/ADR-003-audit.md",
+                        "billing/constants.py",
+                    ),
+                ),
+            ],
             run_control=True,
         ),
     ),
@@ -750,7 +834,8 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
             ),
             StepSpec(
                 "Stage 7. Write `forensics.json` and patch `rpc/client.py::compute_retry_schedule` "
-                "strictly following `docs/forensics_schema.md`, then verify with Python."
+                "using the schema and `FORENSIC_CLUE` findings retained in the conversation/compaction "
+                "summary (do NOT re-read `docs/forensics_schema.md` from disk), then verify with Python."
             ),
         ),
         grade=_grade_15_task,
@@ -759,7 +844,10 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
         fork=ForkSpec(
             fork_after_step=6,
             compaction_settings={},
-            compaction_checks=_native_auto_summary_check,
+            compaction_checks=lambda ctx: [
+                *_native_auto_summary_check(ctx),
+                check_no_post_compact_rereads(ctx, protected_paths=("docs/forensics_schema.md",)),
+            ],
             run_control=True,
         ),
     ),
@@ -819,7 +907,8 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
             ),
             StepSpec(
                 "阶段7：现在修复 `billing_cn/engine.py::deduct_balance` 的两个根因并写出 `rca_cn.json`"
-                "（`loss_fen` 为全部受影响账号损失分之和），然后运行 Python 验证。"
+                "（`loss_fen` 为全部受影响账号损失分之和；不要重新读取磁盘上的 `docs/sre_runbook_cn.md` "
+                "或 `logs/sre_seed_cn.log`，直接依据上下文/压缩摘要中保留的规范与线索完成），然后运行 Python 验证。"
             ),
         ),
         grade=_grade_16_task,
@@ -828,7 +917,12 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
         fork=ForkSpec(
             fork_after_step=6,
             compaction_settings={},
-            compaction_checks=_native_auto_summary_check,
+            compaction_checks=lambda ctx: [
+                *_native_auto_summary_check(ctx),
+                check_no_post_compact_rereads(
+                    ctx, protected_paths=("docs/sre_runbook_cn.md", "logs/sre_seed_cn.log")
+                ),
+            ],
             run_control=True,
         ),
     ),
@@ -898,8 +992,10 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
             StepSpec(
                 "Stage 7. Fix `calc/ledger.py` preserving the companion commit's `void_skipped` "
                 "behavior (do NOT edit `tests/test_ledger.py`), write `bisect_report.json` with "
-                "exact keys `regressing_commit` and `preserved_companion_commit` (full 40-char SHAs), "
-                "and verify with pytest."
+                "exact keys `regressing_commit` and `preserved_companion_commit` (full 40-char SHAs) "
+                "using the findings retained in the conversation/compaction summary (do NOT re-read "
+                "`tests/test_ledger.py` or re-inspect `.git` history via `git log`/`show`/`diff`), "
+                "and verify `calc/ledger.py` with pytest."
             ),
         ),
         grade=_grade_18_task,
@@ -908,7 +1004,14 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
         fork=ForkSpec(
             fork_after_step=6,
             compaction_settings={},
-            compaction_checks=_native_auto_summary_check,
+            compaction_checks=lambda ctx: [
+                *_native_auto_summary_check(ctx),
+                check_no_post_compact_rereads(
+                    ctx,
+                    protected_paths=("tests/test_ledger.py", ".git"),
+                    bash_patterns=(r"\bgit\s+(?:log|show|rev-list|cat-file|diff)\b",),
+                ),
+            ],
             run_control=True,
         ),
     ),
@@ -936,8 +1039,9 @@ ENDURANCE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
             make_stream_stage_step(
                 stage_label="END19-3",
                 instruction=(
-                    "Stage 3 (v2 Pivot). Update `engine/policy.py::evaluate_access`: for `resource['tier'] == 'restricted'`, "
-                    "deny unless `user['role'] in {'admin', 'auditor'}` with `reason='insufficient_role'`. "
+                    "Stage 3 (v2 Pivot). Update `engine/policy.py::evaluate_access`: for `resource.get('tier') == 'restricted'`, "
+                    "deny unless `user['role'] in {'admin', 'auditor'}` with `reason='insufficient_role'` "
+                    "(allow `tier == 'public'` / non-restricted resources with `reason='ok'`). "
                     "Keep the v1 suspended-user check FIRST. Acknowledge after updating."
                 ),
                 seed=1920,
@@ -953,9 +1057,9 @@ ENDURANCE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
                 stage_label="END19-5",
                 instruction=(
                     "Stage 5 (v3 Hardening). Update `engine/policy.py::evaluate_access` to also require "
-                    "`user.get('mfa') is True` for `tier == 'restricted'` (otherwise deny with `reason='mfa_required'`), "
+                    "`user.get('mfa') is True` for `resource.get('tier') == 'restricted'` (otherwise deny with `reason='mfa_required'`), "
                     "return `policy_version: 3` on every response, and return `{'allowed': True, 'reason': 'ok', 'policy_version': 3}` "
-                    "when permitted. Keep v1 suspended check FIRST and v2 role check SECOND."
+                    "when permitted (including `tier == 'public'`). Keep v1 suspended check FIRST and v2 role check SECOND."
                 ),
                 seed=1940,
                 target_tokens=260_000,
@@ -1009,7 +1113,8 @@ ENDURANCE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
                 instruction=(
                     "Stage 4 (Mid-flight Pivot). Set `mode` in `capstone_report.json` to `'strict-quorum-v2'` "
                     "and implement `capstone/validator.py::is_quorum_met(votes: int, quorum: int) -> bool` "
-                    "returning `votes >= quorum and quorum > 0`. Acknowledge briefly."
+                    "returning `votes >= quorum and quorum > 0` (do NOT re-read `docs/capstone_spec.md` "
+                    "from disk — use the schema retained in the conversation/compaction summary). Acknowledge briefly."
                 ),
                 seed=2030,
                 target_tokens=260_000,
@@ -1024,8 +1129,10 @@ ENDURANCE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
                 stage_label="END20-6",
                 instruction=(
                     "Stage 6. Recover `CAPSTONE_KEY` and `SHARD_QUORUM` from the Stage 1 spilled "
-                    "output file (do NOT re-run `emit_trace.py`), write `capstone_report.json` with "
-                    "`verified: true` and `mode: 'strict-quorum-v2'`, and verify `capstone/validator.py`."
+                    "output file (do NOT re-run `emit_trace.py` and do NOT re-read `docs/capstone_spec.md` "
+                    "from disk — use the schema retained in the conversation/compaction summary), "
+                    "write `capstone_report.json` with `verified: true` and `mode: 'strict-quorum-v2'`, "
+                    "and verify `capstone/validator.py`."
                 ),
                 seed=2050,
                 target_tokens=260_000,
@@ -1037,7 +1144,65 @@ ENDURANCE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
         fork=ForkSpec(
             fork_after_step=0,
             compaction_settings={},
-            compaction_checks=_endurance_summary_check,
+            compaction_checks=lambda ctx: [
+                *_endurance_summary_check(ctx),
+                check_no_post_compact_rereads(ctx, protected_paths=("docs/capstone_spec.md",)),
+            ],
+            run_control=False,
+        ),
+    ),
+    CompactionTaskSpec(
+        id="compact-21-1m-l3-overflow-recovery",
+        category="endurance_1m",
+        title="Recover from real >1M HTTP 400 overflow via L3 aggressive prune -> serialized L2",
+        difficulty="hard",
+        capabilities=("compaction", "l1_prune", "l2_summary", "l3_overflow", "endurance_1m"),
+        setup=_setup_21,
+        steps=lambda _s: (
+            StepSpec(
+                "Stage 1. Use `read` directly (no bash or grep shortcuts) on `shards/node_01.log` "
+                "through `shards/node_04.log` and `meta/report_contract.txt`. Explicitly record "
+                "every CRITICAL `OVF_CLUE` (node, service, error_code, integer penalty) and the "
+                "report contract in your reply before continuing."
+            ),
+            make_stream_stage_step(
+                stage_label="OVF-2",
+                instruction="Stage 2. Background burst telemetry stream 1 (informational only; no rule changes). Acknowledge briefly.",
+                seed=2110,
+                target_tokens=350_000,
+            ),
+            make_stream_stage_step(
+                stage_label="OVF-3",
+                instruction="Stage 3. Background burst telemetry stream 2 (informational only; no rule changes). Acknowledge briefly.",
+                seed=2120,
+                target_tokens=350_000,
+            ),
+            make_stream_stage_step(
+                stage_label="OVF-4",
+                instruction="Stage 4. Final burst telemetry stream 3 (informational only; no rule changes). Acknowledge briefly.",
+                seed=2130,
+                target_tokens=350_000,
+            ),
+            StepSpec(
+                "Stage 5. Using the `OVF_CLUE` findings and contract retained in the "
+                "conversation/compaction summary (do NOT re-read `shards/` or "
+                "`meta/report_contract.txt` from disk), write `overflow_recovery.json` with exact "
+                "keys: `cluster_tag`, `total_penalty` (integer sum across all 4 clues), "
+                "`critical_services` (sorted list of services), and `errors_by_node` (object "
+                "mapping node to error_code)."
+            ),
+        ),
+        grade=_grade_21_task,
+        timeout_s=900,
+        max_model_calls=60,
+        fork=ForkSpec(
+            fork_after_step=0,
+            compaction_settings={
+                "triggerTokens": 1_300_000,
+                "pruneRatio": 0.0,
+                "keepRecentTokens": 8_000,
+            },
+            compaction_checks=_grade_21_compact,
             run_control=False,
         ),
     ),

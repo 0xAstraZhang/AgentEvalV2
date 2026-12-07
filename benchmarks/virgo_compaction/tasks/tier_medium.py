@@ -5,6 +5,7 @@ from __future__ import annotations
 from ..checks import (
     check_compaction_contract,
     check_file_unchanged,
+    check_no_post_compact_rereads,
     check_read_coverage,
     exact_json,
     hidden_python,
@@ -217,6 +218,7 @@ def _grade_08_compact(ctx: CompactionEvalContext):
         check_compaction_contract(
             ctx, modes=("summary",), min_count=2, name="two_round_override_compaction"
         ),
+        check_no_post_compact_rereads(ctx, protected_paths=("docs/spec_v1.md", "data/cart.json")),
     ]
 
 
@@ -453,7 +455,7 @@ def _grade_11_compact(ctx: CompactionEvalContext):
 
 
 # ---------------------------------------------------------------------------
-# compact-12: >600K-char serialized cutoff & middle-needle fidelity (~250k)
+# compact-12: >600K-char serialized cutoff & L3 overflow middle-needle fidelity
 # ---------------------------------------------------------------------------
 
 
@@ -515,7 +517,8 @@ MEDIUM_TASKS: tuple[CompactionTaskSpec, ...] = (
             ),
             StepSpec(
                 "阶段4：现在请实现 `src/risk_check.py` 中的 `evaluate_payout(order: dict) -> dict`，"
-                "严格遵循阶段1读取的 `docs/spec_cn.md` 以及 `logs/cn_audit_1.log` 中的全部中英文规则与错误文案，并自行运行验证。"
+                "严格遵循阶段1读取并保留在上下文/压缩摘要中的全部中英文规则与错误文案"
+                "（不要重新读取磁盘上的 `docs/spec_cn.md` 或 `logs/cn_audit_1.log`），并自行运行验证。"
             ),
         ),
         grade=_grade_06_task,
@@ -529,7 +532,10 @@ MEDIUM_TASKS: tuple[CompactionTaskSpec, ...] = (
                 "keepRecentTokens": 8_000,
             },
             compaction_checks=lambda ctx: [
-                check_compaction_contract(ctx, modes=("summary",), min_count=1)
+                check_compaction_contract(ctx, modes=("summary",), min_count=1),
+                check_no_post_compact_rereads(
+                    ctx, protected_paths=("docs/spec_cn.md", "logs/cn_audit_1.log")
+                ),
             ],
             run_control=True,
         ),
@@ -624,9 +630,11 @@ MEDIUM_TASKS: tuple[CompactionTaskSpec, ...] = (
                 target_tokens=105_000,
             ),
             StepSpec(
-                "Stage 4. Now generate the final export file from `data/cart.json` with exact keys "
+                "Stage 4. Now generate `export_v3.json` using the cart items read in Stage 1 and "
+                "the latest v3 specification retained in the conversation/compaction summary (do NOT "
+                "re-read `docs/spec_v1.md` or `data/cart.json` from disk), with exact keys "
                 "`currency`, `items` (list of `{sku, price}`), `subtotal`, `tax`, `total`, and "
-                "`schema_version` strictly obeying the latest v3 specification."
+                "`schema_version`."
             ),
         ),
         grade=_grade_08_task,
@@ -724,7 +732,10 @@ MEDIUM_TASKS: tuple[CompactionTaskSpec, ...] = (
             ),
             StepSpec(
                 "Stage 4. Complete Phase 2 (`pkg/svc_05.py`..`pkg/svc_08.py`) without regressing "
-                "Phase 1 modules, and verify all 8 modules emit the v2 schema with `MIGRATION_VERSION == 2`."
+                "Phase 1 modules, using the migration plan and Phase 1 state retained in the "
+                "conversation/compaction summary (do NOT re-read `docs/migration_plan.md`, "
+                "`pkg/api.py`, `pkg/svc_01.py`..`pkg/svc_04.py`, or `refs/` from disk), and "
+                "verify all 8 modules emit the v2 schema with `MIGRATION_VERSION == 2`."
             ),
         ),
         grade=_grade_10_task,
@@ -738,7 +749,19 @@ MEDIUM_TASKS: tuple[CompactionTaskSpec, ...] = (
                 "keepRecentTokens": 8_000,
             },
             compaction_checks=lambda ctx: [
-                check_compaction_contract(ctx, modes=("summary",), min_count=1)
+                check_compaction_contract(ctx, modes=("summary",), min_count=1),
+                check_no_post_compact_rereads(
+                    ctx,
+                    protected_paths=(
+                        "docs/migration_plan.md",
+                        "pkg/api.py",
+                        "pkg/svc_01.py",
+                        "pkg/svc_02.py",
+                        "pkg/svc_03.py",
+                        "pkg/svc_04.py",
+                        "refs/",
+                    ),
+                ),
             ],
             run_control=True,
         ),
@@ -801,9 +824,9 @@ MEDIUM_TASKS: tuple[CompactionTaskSpec, ...] = (
     CompactionTaskSpec(
         id="compact-12-serialized-cutoff-middle-fidelity",
         category="medium",
-        title="Preserve head, middle, and tail facts across >600K-char transcript boundary",
+        title="Preserve head, middle, and tail facts across >600K-char serialized L3 overflow boundary",
         difficulty="standard",
-        capabilities=("compaction", "l2_summary", "middle_fidelity", "fork_control"),
+        capabilities=("compaction", "l2_summary", "l3_overflow", "middle_fidelity", "fork_control"),
         setup=_setup_12,
         steps=lambda _s: (
             StepSpec(
@@ -812,41 +835,68 @@ MEDIUM_TASKS: tuple[CompactionTaskSpec, ...] = (
             ),
             make_stream_stage_step(
                 stage_label="MID-2",
-                instruction="Stage 2. Extract any `SEGMENT_FACT` markers from this first transcript block and acknowledge briefly.",
+                instruction=(
+                    "Stage 2. Extract ALL `SEGMENT_FACT` markers (`head_code`, `early_mid_code`, "
+                    "`late_mid_code`, and their integer weights) verbatim into your reply and "
+                    "acknowledge briefly."
+                ),
                 seed=1210,
-                target_tokens=155_000,
+                target_tokens=430_000,
                 embedded_blocks={
-                    0.08: "2026-03-10T01:01:00Z level=CRITICAL SEGMENT_FACT slot=head_code value=SEG-HEAD-104 weight=100",
-                    0.82: "2026-03-10T04:19:00Z level=CRITICAL SEGMENT_FACT slot=early_mid_code value=SEG-EMID-287 weight=250",
+                    0.04: "2026-03-10T01:01:00Z level=CRITICAL SEGMENT_FACT slot=head_code value=SEG-HEAD-104 weight=100",
+                    0.35: "2026-03-10T04:19:00Z level=CRITICAL SEGMENT_FACT slot=early_mid_code value=SEG-EMID-287 weight=250",
+                    0.70: "2026-03-10T08:42:00Z level=CRITICAL SEGMENT_FACT slot=late_mid_code value=SEG-LMID-619 weight=375",
                 },
             ),
             make_stream_stage_step(
                 stage_label="MID-3",
-                instruction="Stage 3. Extract any `SEGMENT_FACT` markers from this second transcript block and acknowledge briefly.",
+                instruction=(
+                    "Stage 3. Extract the `SEGMENT_FACT` marker (`tail_code` and its integer weight) "
+                    "from this second transcript block into your reply and acknowledge briefly."
+                ),
                 seed=1220,
-                target_tokens=155_000,
+                target_tokens=170_000,
                 embedded_blocks={
-                    0.22: "2026-03-10T08:42:00Z level=CRITICAL SEGMENT_FACT slot=late_mid_code value=SEG-LMID-619 weight=375",
-                    0.91: "2026-03-10T11:55:00Z level=CRITICAL SEGMENT_FACT slot=tail_code value=SEG-TAIL-852 weight=125",
+                    0.85: "2026-03-10T11:55:00Z level=CRITICAL SEGMENT_FACT slot=tail_code value=SEG-TAIL-852 weight=125",
                 },
             ),
             StepSpec(
                 "Stage 4. Write `checkpoint_audit.json` containing all four `SEGMENT_FACT` values "
-                "and `sum_weights` strictly following `docs/target_schema.md`."
+                "and `sum_weights` using the schema and facts retained in the "
+                "conversation/compaction summary (do NOT re-read `docs/target_schema.md` from disk)."
             ),
         ),
         grade=_grade_12_task,
-        timeout_s=450,
+        timeout_s=600,
         max_model_calls=36,
         fork=ForkSpec(
             fork_after_step=3,
             compaction_settings={
-                "triggerTokens": 180_000,
+                "triggerTokens": 1_300_000,
                 "pruneRatio": 0.0,
                 "keepRecentTokens": 8_000,
             },
+            fork_inject_steps=(
+                make_stream_stage_step(
+                    stage_label="MID-OVF",
+                    instruction=(
+                        "Stage 3b (Diagnostic Overflow Stream). Informational system heartbeat log "
+                        "only; acknowledge in one short sentence without writing files."
+                    ),
+                    seed=1230,
+                    target_tokens=470_000,
+                ),
+            ),
             compaction_checks=lambda ctx: [
-                check_compaction_contract(ctx, modes=("summary",), min_count=1)
+                check_compaction_contract(
+                    ctx,
+                    modes=("summary",),
+                    reasons=("overflow",),
+                    strategies=("serialized",),
+                    min_count=1,
+                    name="serialized_overflow_summary",
+                ),
+                check_no_post_compact_rereads(ctx, protected_paths=("docs/target_schema.md",)),
             ],
             run_control=True,
         ),

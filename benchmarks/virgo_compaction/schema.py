@@ -23,7 +23,7 @@ TIER_QUOTAS: dict[str, int] = {
     "controlled": 5,
     "medium": 7,
     "native_1m": 6,
-    "endurance_1m": 2,
+    "endurance_1m": 3,
 }
 
 

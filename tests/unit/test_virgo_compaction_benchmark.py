@@ -13,7 +13,7 @@ import pytest
 
 from agenteval._config import default_store_dir
 from agenteval.graders.llm_judge import load_rubric
-from agenteval.protocol import SpanRecord, SpanType
+from agenteval.protocol import Outcome, SpanRecord, SpanStatus, SpanType
 from agenteval.storage import AgentEvalStore
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,6 +28,7 @@ with pytest.MonkeyPatch.context() as _imports:
     from benchmarks.virgo_compaction.checks import (
         check_compaction_contract,
         check_compaction_files_recorded,
+        check_no_post_compact_rereads,
         check_spilled_output_recovered,
         check_subagent_compaction_recorded,
     )
@@ -43,6 +44,7 @@ with pytest.MonkeyPatch.context() as _imports:
     from benchmarks.virgo_compaction.telemetry import (
         aggregate_causal_metrics,
         extract_compaction_telemetry,
+        render_report,
     )
 
 
@@ -59,13 +61,13 @@ def test_registry_rubric_and_cli_filters(capsys):
     assert runner.DEFAULT_STORE_DIR == default_store_dir()
     validate_registry(ALL_TASKS, strict_quotas=True)
     ids = [task.id for task in ALL_TASKS]
-    assert len(ids) == len(set(ids)) == len(TASKS_BY_ID) == sum(TIER_QUOTAS.values()) == 20
+    assert len(ids) == len(set(ids)) == len(TASKS_BY_ID) == sum(TIER_QUOTAS.values()) == 21
     assert all(re.fullmatch(r"compact-\d{2}(?:-[a-z0-9]+)+", tid) for tid in ids)
     assert len(load_rubric(ROOT / "benchmarks/virgo_compaction/rubric.yaml").dimensions) == 4
 
     assert runner.main(["--list"]) == 0
     *lines, count = capsys.readouterr().out.splitlines()
-    assert count == "20 tasks"
+    assert count == "21 tasks"
     assert [line.split("\t")[0] for line in lines] == ids
 
     for tier, expected_count in TIER_QUOTAS.items():
@@ -78,7 +80,17 @@ def test_registry_rubric_and_cli_filters(capsys):
     assert runner.main(["--list", "--difficulty", "standard"]) == 0
     assert capsys.readouterr().out.splitlines()[-1] == "7 tasks"
     assert runner.main(["--list", "--difficulty", "hard"]) == 0
-    assert capsys.readouterr().out.splitlines()[-1] == "8 tasks"
+    assert capsys.readouterr().out.splitlines()[-1] == "9 tasks"
+
+
+def _virgo_text_tokens(text: str) -> int:
+    char_len = len(text)
+    if text.isascii():
+        return (char_len * 2) // 5
+    utf8_len = len(text.encode("utf-8", errors="ignore"))
+    non_ascii = min(char_len, (utf8_len - char_len) // 2)
+    ascii_chars = char_len - non_ascii
+    return (ascii_chars * 2) // 5 + non_ascii
 
 
 @pytest.mark.parametrize("task", ALL_TASKS, ids=lambda t: t.id)
@@ -95,19 +107,37 @@ def test_setup_steps_fork_bounds_and_json_state(task, tmp_path):
         assert (ws.workspace / (task.cwd_rel or ".")).is_dir()
         assert task.fork is not None
         if task.id.startswith("compact-12-"):
-            assert sum(len(step.prompt) for step in steps[1:3]) > 600_000
+            assert sum(len(step.prompt) for step in steps[1:3]) > 1_200_000
+            assert task.fork.compaction_settings["triggerTokens"] == 1_300_000
+            assert task.fork.compaction_settings["pruneRatio"] == 0.0
+            assert len(task.fork.fork_inject_steps) == 1
+            inject_prompt = task.fork.fork_inject_steps[0].prompt
+            assert len(inject_prompt) > 1_000_000
+            assert _virgo_text_tokens(inject_prompt) <= 1_015_808 // 2
+            assert steps[1].prompt.index("head_code") < 100_000
+            assert "early_mid_code" in steps[1].prompt and "late_mid_code" in steps[1].prompt
+            assert "tail_code" in steps[2].prompt
         if task.category == "native_1m":
             assert task.user_settings_override == {"maxTokens": 32_768}
             assert task.fork.compaction_settings == {}
-            # Estimate from emitted text using the sampled DeepSeek logs (~2.57 ASCII
-            # chars or 1.70 bilingual chars/token). Leave room for replies and tool calls.
+            # Estimate from emitted text using the calibrated _text_tokens() / DeepSeek ratio
+            # on effective_input_window = 1,015,808 (L1 = 609,484, L2 = 812,646).
             prefix_chars = sum(len(s.prompt) for s in steps[: task.fork.fork_after_step])
             if task.id.startswith("compact-13-"):
                 shard_bytes = sum((ws.workspace / p).stat().st_size for p in state["shards"])
-                assert 609_000 < (prefix_chars + shard_bytes) / 2.57 < 812_000
+                assert 609_484 < (prefix_chars + shard_bytes) / 2.57 < 812_646
             else:
                 chars_per_token = 1.70 if "cjk_tokens" in task.capabilities else 2.57
-                assert 812_000 < prefix_chars / chars_per_token < 967_000
+                assert 812_646 < prefix_chars / chars_per_token < 967_000
+        if task.category == "endurance_1m":
+            assert not task.user_settings_override
+            if task.id.startswith("compact-21-"):
+                assert len(state["shards"]) == 4
+                assert task.fork.compaction_settings["triggerTokens"] == 1_300_000
+                assert task.fork.compaction_settings["pruneRatio"] == 0.0
+                stream_tokens = sum(_virgo_text_tokens(s.prompt) for s in steps[1:4])
+                assert stream_tokens > 1_015_808
+                assert _virgo_text_tokens(steps[3].prompt) <= 1_015_808 // 2
         if task.fork.run_control:
             assert 1 <= task.fork.fork_after_step < len(steps)
         else:
@@ -245,8 +275,14 @@ def test_compaction_checks_and_telemetry(compaction_ctx):
     assert metrics["subagent_compactions"] == 1
     assert metrics["strategies"] == {"in_context": 1}
     assert metrics["max_tokens_before"] == 30000
+    assert metrics["l1_tokens_reclaimed"] == 15000
+    assert metrics["l2_tokens_reclaimed"] == 0
     assert metrics["total_tokens_reclaimed"] == 15000
     assert metrics["compression_ratio"] == 10.0
+    assert metrics["min_compression_ratio"] == 10.0
+    assert metrics["max_compression_ratio"] == 10.0
+    assert metrics["owner_resurrected"] == 0
+    assert metrics["cache_drop_anomalies"] == 0
     assert metrics["compaction_llm_calls"] == 1
     assert metrics["compaction_llm_tokens"] == 12600
     assert metrics["cached_input_ratio"] == round(10500 / 15000, 4)
@@ -271,6 +307,25 @@ def test_compaction_checks_and_telemetry(compaction_ctx):
 
 @pytest.mark.parametrize("task", (*NATIVE_1M_TASKS, *ENDURANCE_1M_TASKS), ids=lambda t: t.id)
 def test_native_compaction_reasons(compaction_ctx, task):
+    if task.id.startswith("compact-21-"):
+        for reason in ("auto", "overflow", "manual"):
+            ctx = replace(
+                compaction_ctx,
+                task=task,
+                session_records=[
+                    {"type": "compaction", "mode": "prune", "reason": reason},
+                    {
+                        "type": "compaction",
+                        "mode": "summary",
+                        "reason": reason,
+                        "strategy": "serialized",
+                    },
+                ],
+            )
+            passed = all(check.passed for check in task.fork.compaction_checks(ctx))
+            assert passed == (reason == "overflow")
+        return
+
     mode = "prune" if task.id.startswith("compact-13-") else "summary"
     for reason in ("auto", "overflow", "manual"):
         ctx = replace(
@@ -312,21 +367,20 @@ def test_workspace_rereads_at_child_compaction(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("child_tid", "agent", "expected_ratio"),
+    ("child_tid", "agent", "expected_ratio", "expected_l2_reclaimed"),
     [
-        ("t--subagent-1", None, 20),
-        ("t--subagent-1-2", "subagent-1", 20),  # Importer disambiguated the child trajectory ID.
-        ("t--subagent-2", None, 100),  # No matching child call: estimate from summary length.
+        ("t--subagent-1", None, 20.0, 9_500),
+        ("t--subagent-1-2", "subagent-1", 20.0, 9_500),  # Importer disambiguated the child trajectory ID.
+        ("t--subagent-2", None, None, 0),  # prev_in exists without nxt_in: no synthetic ratio fabrication.
     ],
 )
-def test_subagent_summary_telemetry(child_tid, agent, expected_ratio):
+def test_subagent_summary_telemetry(child_tid, agent, expected_ratio, expected_l2_reclaimed):
     entry = {
         "type": "compaction",
         "mode": "summary",
         "reason": "auto",
         "strategy": "serialized",
         "tokens_before": 10_000,
-        "tokens_reclaimed": 8_000,
         "summary": "x" * 400,
         "timestamp": "2026-03-10T10:00:05+00:00",
     }
@@ -342,7 +396,7 @@ def test_subagent_summary_telemetry(child_tid, agent, expected_ratio):
         )
         for i, (tid, owner, second, tokens) in enumerate(
             [
-                ("t--subagent-1", None, 1, 100),
+                ("t--subagent-1", None, 1, 10_000),
                 ("t--subagent-2", None, 6, 250),
                 ("t", "main", 7, 2_000),
                 (child_tid, agent, 8, 500),
@@ -356,10 +410,352 @@ def test_subagent_summary_telemetry(child_tid, agent, expected_ratio):
     assert metrics["strategies"] == {"serialized": 1}
     assert metrics["reasons"] == {"auto": 1}
     assert metrics["max_tokens_before"] == 10_000
-    assert metrics["total_tokens_reclaimed"] == 8_000
+    assert metrics["l1_tokens_reclaimed"] == 0
+    assert metrics["l2_tokens_reclaimed"] == expected_l2_reclaimed
+    assert metrics["total_tokens_reclaimed"] == expected_l2_reclaimed
     assert metrics["compression_ratio"] == expected_ratio
-    # The main summary must likewise ignore an earlier child call.
-    assert extract_compaction_telemetry([entry], calls)["compression_ratio"] == 5
+    assert metrics["min_compression_ratio"] == expected_ratio
+    assert metrics["max_compression_ratio"] == expected_ratio
+    # Without a main pre-call, main summary falls back to tokens_before / nxt_in = 10_000 / 2_000 = 5.0
+    # and ignores earlier child calls.
+    main_metrics = extract_compaction_telemetry([entry], calls)
+    assert main_metrics["compression_ratio"] == 5.0
+    assert main_metrics["l2_tokens_reclaimed"] == 0
+
+
+def test_telemetry_multi_summary_ratios_errored_calls_and_report():
+    session_records = [
+        {
+            "type": "compaction",
+            "mode": "prune",
+            "reason": "auto",
+            "tokens_before": 60_000,
+            "tokens_reclaimed": 12_000,
+            "timestamp": "2026-03-10T10:00:02+00:00",
+        },
+        {
+            "type": "compaction",
+            "mode": "summary",
+            "reason": "auto",
+            "strategy": "in_context",
+            "tokens_before": 95_000,
+            "summary_timestamp": 1773136805.5,  # 2026-03-10T10:00:05.5+00:00
+            "timestamp": "2026-03-10T10:00:05+00:00",
+        },
+        {
+            "type": "compaction",
+            "mode": "summary",
+            "reason": "overflow",
+            "strategy": "serialized",
+            "tokens_before": 190_000,
+            "summary_timestamp": 1773136815.5,  # 2026-03-10T10:00:15.5+00:00
+            "timestamp": "2026-03-10T10:00:15+00:00",
+        },
+    ]
+    spans = [
+        SpanRecord(
+            trajectory_id="t",
+            turn_idx=0,
+            span_id="a1",
+            span_type=SpanType.LLM_CALL,
+            started_at="2026-03-10T10:00:04+00:00",
+            payload={"input_tokens": 100_000, "cached_input_tokens": 90_000},
+            metadata={"purpose": "agent"},
+        ),
+        # Compaction LLM call must be ignored by prev_in/nxt_in.
+        SpanRecord(
+            trajectory_id="t",
+            turn_idx=1,
+            span_id="c1",
+            span_type=SpanType.LLM_CALL,
+            started_at="2026-03-10T10:00:05+00:00",
+            payload={"input_tokens": 99_000, "cached_input_tokens": 95_000},
+            metadata={"purpose": "compaction"},
+        ),
+        SpanRecord(
+            trajectory_id="t",
+            turn_idx=2,
+            span_id="a2",
+            span_type=SpanType.LLM_CALL,
+            started_at="2026-03-10T10:00:08+00:00",
+            payload={"input_tokens": 20_000, "cached_input_tokens": 5_000},
+            metadata={"purpose": "agent"},
+        ),
+        # Errored overflow request before L3 summary must be excluded from prev_in/nxt_in.
+        SpanRecord(
+            trajectory_id="t",
+            turn_idx=3,
+            span_id="a3-err",
+            span_type=SpanType.LLM_CALL,
+            status=SpanStatus.ERROR,
+            started_at="2026-03-10T10:00:14+00:00",
+            payload={"input_tokens": 999_000, "cached_input_tokens": 0},
+            metadata={"purpose": "agent"},
+        ),
+        SpanRecord(
+            trajectory_id="t",
+            turn_idx=3,
+            span_id="a3",
+            span_type=SpanType.LLM_CALL,
+            started_at="2026-03-10T10:00:13+00:00",
+            payload={"input_tokens": 200_000, "cached_input_tokens": 180_000},
+            metadata={"purpose": "agent"},
+        ),
+        SpanRecord(
+            trajectory_id="t",
+            turn_idx=4,
+            span_id="a4",
+            span_type=SpanType.LLM_CALL,
+            started_at="2026-03-10T10:00:18+00:00",
+            payload={"input_tokens": 10_000, "cached_input_tokens": 2_000},
+            metadata={"purpose": "agent"},
+        ),
+    ]
+    metrics = extract_compaction_telemetry(session_records, spans)
+    # Round 1: 100k -> 20k (5.0x, 80k reclaimed); Round 2: 200k -> 10k (20.0x, 190k reclaimed).
+    # Aggregate ratio = (100k + 200k) / (20k + 10k) = 10.0x.
+    assert metrics["compression_ratio"] == 10.0
+    assert metrics["min_compression_ratio"] == 5.0
+    assert metrics["max_compression_ratio"] == 20.0
+    assert metrics["l1_tokens_reclaimed"] == 12_000
+    assert metrics["l2_tokens_reclaimed"] == 270_000
+    assert metrics["total_tokens_reclaimed"] == 282_000
+    # Wait: a2 (20k) -> a3 (200k, cached=180k >= 10k) is fine; both drops follow summaries.
+    assert metrics["cache_drop_anomalies"] == 0
+
+    report = render_report(
+        {
+            "run_tag": "test-tag",
+            "passed": 1,
+            "total": 1,
+            "pass_rate": 1.0,
+            "by_category": {"medium": {"passed": 1, "total": 1, "pass_rate": 1.0}},
+            "tasks": [
+                {
+                    "task_id": "compact-12",
+                    "category": "medium",
+                    "status": Outcome.PASS,
+                    "score": 1.0,
+                    "duration_s": 12.5,
+                    "turns": 4,
+                    "tool_calls": 2,
+                    "tokens": 330_000,
+                    "failed_checks": [],
+                    "inspect_command": "uv run agenteval inspect eval://t",
+                    "compaction": {**metrics, "owner_resurrected": 1, "cache_drop_anomalies": 2},
+                }
+            ],
+            "ui_command": "uv run agenteval ui",
+        }
+    )
+    assert "10.0x (min 5.0x)" in report
+    assert "resurrected=1, cache_drop=2" in report
+    assert "| Anomalies |" in report
+
+
+def test_owner_resurrected_detection_cases():
+    def msg(entry_id: str, role: str, *, kind: str | None = None, content=None):
+        payload: dict = {"role": role, "content": "hi" if content is None else content}
+        if kind is not None:
+            payload["kind"] = kind
+        return {"type": "message", "id": entry_id, "message": payload}
+
+    # 1. Resurrected owner with non-thinking evicted message between kept_ids[0] and kept_ids[1].
+    records_resurrected = [
+        msg("u0", "user"),
+        msg("a1", "assistant", content=[{"type": "text", "text": "step 1"}]),
+        msg("a2", "assistant", content=[{"type": "text", "text": "step 2"}]),
+        {"type": "compaction", "mode": "summary", "kept_ids": ["u0", "a2"], "summary": "s"},
+    ]
+    assert extract_compaction_telemetry(records_resurrected, [])["owner_resurrected"] == 1
+
+    # 2. Adjacent kept_ids (no evicted message between them) -> not resurrected.
+    records_adjacent = [
+        msg("u0", "user"),
+        msg("a1", "assistant", content=[{"type": "text", "text": "step 1"}]),
+        {"type": "compaction", "mode": "summary", "kept_ids": ["u0", "a1"], "summary": "s"},
+    ]
+    assert extract_compaction_telemetry(records_adjacent, [])["owner_resurrected"] == 0
+
+    # 3. Only a thinking-only assistant message between kept_ids[0] and kept_ids[1] -> not resurrected.
+    records_thinking_only = [
+        msg("u0", "user"),
+        msg("a1", "assistant", content=[{"type": "thinking", "thinking": "internal"}]),
+        msg("a2", "assistant", content=[{"type": "text", "text": "step 2"}]),
+        {"type": "compaction", "mode": "summary", "kept_ids": ["u0", "a2"], "summary": "s"},
+    ]
+    assert extract_compaction_telemetry(records_thinking_only, [])["owner_resurrected"] == 0
+
+    # 4. kind != None user message (e.g. summary) -> not counted as owner resurrection.
+    records_kind_user = [
+        msg("u0", "user", kind="summary"),
+        msg("a1", "assistant", content=[{"type": "text", "text": "step 1"}]),
+        msg("a2", "assistant", content=[{"type": "text", "text": "step 2"}]),
+        {"type": "compaction", "mode": "summary", "kept_ids": ["u0", "a2"], "summary": "s"},
+    ]
+    assert extract_compaction_telemetry(records_kind_user, [])["owner_resurrected"] == 0
+
+    # 5. Subagent transcript resurrection is also counted.
+    assert (
+        extract_compaction_telemetry([], [], {"subagent-1": records_resurrected})[
+            "owner_resurrected"
+        ]
+        == 1
+    )
+
+
+def test_cache_drop_anomalies_edges_and_prune_timestamp():
+    def llm(span_id: str, ts: str, inp: int, cached: int, *, status=SpanStatus.OK, purpose="agent"):
+        return SpanRecord(
+            trajectory_id="t",
+            turn_idx=0,
+            span_id=span_id,
+            span_type=SpanType.LLM_CALL,
+            status=status,
+            started_at=ts,
+            payload={"input_tokens": inp, "cached_input_tokens": cached},
+            metadata={"purpose": purpose},
+        )
+
+    # Unexplained cache drop (20k -> 1k cached) with an intervening errored span -> 1 anomaly.
+    spans_drop = [
+        llm("c0", "2026-03-10T10:00:01+00:00", 5_000, 0),  # < 10_000 prev_in -> ignored
+        llm("c1", "2026-03-10T10:00:03+00:00", 20_000, 18_000),
+        llm("c-err", "2026-03-10T10:00:04+00:00", 25_000, 0, status=SpanStatus.ERROR),
+        llm("c2", "2026-03-10T10:00:05+00:00", 22_000, 1_000),
+    ]
+    assert extract_compaction_telemetry([], spans_drop)["cache_drop_anomalies"] == 1
+
+    # Mode == "prune" stores integer-second timestamp (10:00:05) while prev call started at 10:00:05.800:
+    # (prev_ts - 1.0) <= comp_ts <= curr_ts prevents a false cache-drop anomaly.
+    spans_prune_edge = [
+        llm("c1", "2026-03-10T10:00:05.800000+00:00", 50_000, 45_000),
+        llm("c2", "2026-03-10T10:00:06.200000+00:00", 30_000, 2_000),
+    ]
+    prune_rec = [
+        {
+            "type": "compaction",
+            "mode": "prune",
+            "reason": "auto",
+            "tokens_reclaimed": 20_000,
+            "timestamp": "2026-03-10T10:00:05+00:00",
+        }
+    ]
+    assert extract_compaction_telemetry(prune_rec, spans_prune_edge)["cache_drop_anomalies"] == 0
+
+    # An older prune (10:00:04) strictly before prev_ts - 1.0 does NOT excuse a drop after 10:00:05.8.
+    old_prune = [{**prune_rec[0], "timestamp": "2026-03-10T10:00:04+00:00"}]
+    assert extract_compaction_telemetry(old_prune, spans_prune_edge)["cache_drop_anomalies"] == 1
+
+
+def test_check_no_post_compact_rereads(compaction_ctx):
+    comp_rec = [
+        {
+            "type": "compaction",
+            "mode": "summary",
+            "reason": "auto",
+            "summary": "s",
+            "summary_timestamp": 1773136805.0,  # 2026-03-10T10:00:05+00:00
+        }
+    ]
+
+    def tool(span_id: str, name: str, args: dict, ts: str, *, err: bool = False):
+        return SpanRecord(
+            trajectory_id="t",
+            turn_idx=0,
+            span_id=span_id,
+            span_type=SpanType.TOOL_CALL,
+            status=SpanStatus.ERROR if err else SpanStatus.OK,
+            started_at=ts,
+            payload={"tool_name": name, "raw_arguments": args, "is_error": err},
+        )
+
+    # Pre-compaction read, post-compaction pytest, python import, git status, .gitignore read, and errored read all pass.
+    clean_spans = [
+        tool("t1", "read", {"path": "docs/spec_cn.md"}, "2026-03-10T10:00:02+00:00"),
+        tool("t2", "bash", {"command": "pytest tests/test_ledger.py"}, "2026-03-10T10:00:08+00:00"),
+        tool(
+            "t3",
+            "bash",
+            {"command": "python3 -c 'import pkg.svc_01; print(pkg.svc_01.emit(1))'"},
+            "2026-03-10T10:00:09+00:00",
+        ),
+        tool("t4", "bash", {"command": "git status"}, "2026-03-10T10:00:10+00:00"),
+        tool("t5", "bash", {"command": "cat .gitignore"}, "2026-03-10T10:00:11+00:00"),
+        tool("t6", "read", {"path": "docs/spec_cn.md"}, "2026-03-10T10:00:12+00:00", err=True),
+    ]
+    ctx_clean = replace(compaction_ctx, session_records=comp_rec, spans=clean_spans)
+    assert check_no_post_compact_rereads(
+        ctx_clean,
+        protected_paths=("docs/spec_cn.md", "tests/test_ledger.py", ".git", "refs/"),
+        bash_patterns=(r"\bgit\s+(?:log|show|rev-list|cat-file|diff)\b",),
+    ).passed
+
+    # True positives: post-compaction read, grep under refs/, cat, python open()/read_text(), and git log.
+    for bad_span in [
+        tool("b1", "read", {"path": str(compaction_ctx.workspace / "docs/spec_cn.md")}, "2026-03-10T10:00:08+00:00"),
+        tool("b2", "grep", {"pattern": "DESC", "path": "refs/inventory_01.txt"}, "2026-03-10T10:00:08+00:00"),
+        tool("b3", "bash", {"command": "cat tests/test_ledger.py"}, "2026-03-10T10:00:08+00:00"),
+        tool(
+            "b4",
+            "bash",
+            {"command": "python3 -c \"print(open('docs/spec_cn.md').read())\""},
+            "2026-03-10T10:00:08+00:00",
+        ),
+        tool(
+            "b5",
+            "bash",
+            {"command": "python3 -c \"from pathlib import Path; print(Path('docs/spec_cn.md').read_text())\""},
+            "2026-03-10T10:00:08+00:00",
+        ),
+        tool("b6", "bash", {"command": "git log -p -n 3"}, "2026-03-10T10:00:08+00:00"),
+    ]:
+        bad_ctx = replace(compaction_ctx, session_records=comp_rec, spans=[bad_span])
+        res = check_no_post_compact_rereads(
+            bad_ctx,
+            protected_paths=("docs/spec_cn.md", "tests/test_ledger.py", ".git", "refs/"),
+            bash_patterns=(r"\bgit\s+(?:log|show|rev-list|cat-file|diff)\b",),
+        )
+        assert not res.passed, f"Expected failure for {bad_span.payload}"
+
+
+def test_compact_12_and_21_contracts(compaction_ctx):
+    t12 = TASKS_BY_ID["compact-12-serialized-cutoff-middle-fidelity"]
+    in_ctx = replace(
+        compaction_ctx,
+        task=t12,
+        session_records=[
+            {"type": "compaction", "mode": "summary", "reason": "auto", "strategy": "in_context"}
+        ],
+    )
+    assert not all(c.passed for c in t12.fork.compaction_checks(in_ctx))
+    ser_ovf = replace(
+        compaction_ctx,
+        task=t12,
+        session_records=[
+            {"type": "compaction", "mode": "summary", "reason": "overflow", "strategy": "serialized"}
+        ],
+    )
+    assert all(c.passed for c in t12.fork.compaction_checks(ser_ovf))
+
+    t21 = TASKS_BY_ID["compact-21-1m-l3-overflow-recovery"]
+    assert t21.category == "endurance_1m"
+    assert not t21.fork.run_control
+    prune_only = replace(
+        compaction_ctx,
+        task=t21,
+        session_records=[{"type": "compaction", "mode": "prune", "reason": "overflow"}],
+    )
+    assert not all(c.passed for c in t21.fork.compaction_checks(prune_only))
+    prune_and_ser = replace(
+        compaction_ctx,
+        task=t21,
+        session_records=[
+            {"type": "compaction", "mode": "prune", "reason": "overflow"},
+            {"type": "compaction", "mode": "summary", "reason": "overflow", "strategy": "serialized"},
+        ],
+    )
+    assert all(c.passed for c in t21.fork.compaction_checks(prune_and_ser))
 
 
 def test_paired_suffix_timing_and_control_contamination(tmp_path, monkeypatch):

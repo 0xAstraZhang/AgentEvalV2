@@ -321,6 +321,7 @@ def _setup_05(ws: TaskWorkspace) -> dict:
     write_files(
         ws.workspace,
         {
+            "shards/manifest.txt": "shards/node_1.log\nshards/node_2.log\nshards/node_3.log\n",
             "shards/node_1.log": make_telemetry_shard(
                 seed=501,
                 shard_label="NODE-1",
@@ -347,9 +348,10 @@ def _setup_05(ws: TaskWorkspace) -> dict:
             ),
             "docs/brief.md": (
                 "# Cluster Audit Brief\n"
-                "Delegate the full reading of `shards/node_1.log`, `shards/node_2.log`, and "
-                "`shards/node_3.log` to ONE read-only subagent. Have the subagent read all three "
-                "files directly with `read` and report every `CRITICAL` fault_code and affected_keys.\n"
+                "Delegate the shard audit to ONE read-only subagent (do NOT read `shards/` from the main agent). "
+                "Instruct the subagent to first read `shards/manifest.txt` with `read` to discover the shard paths, "
+                "then read every listed shard file directly with `read` (no bash/grep shortcuts) and report every "
+                "`CRITICAL` `node`, `fault_code`, and `affected_keys`.\n"
             ),
         },
     )
@@ -544,11 +546,13 @@ CONTROLLED_TASKS: tuple[CompactionTaskSpec, ...] = (
                 "sentence without spawning any subagent or reading `shards/` yet."
             ),
             StepSpec(
-                "Stage 2. Launch one read-only subagent to read `shards/node_1.log`, "
-                "`shards/node_2.log`, and `shards/node_3.log` directly with `read` (no bash/grep "
-                "shortcuts) and report all CRITICAL faults. Using the subagent's findings, write "
-                "`cluster_faults.json` with keys `faults` (list ordered NODE-1..NODE-3, each with "
-                "`node`, `fault_code`, `affected_keys` int) and `total_affected_keys` (int)."
+                "Stage 2. Launch one read-only subagent directly (do NOT read `shards/` yourself) "
+                "and instruct the subagent to first read `shards/manifest.txt` with `read` to discover "
+                "the shard paths, then read every listed shard file directly with `read` (no bash/grep "
+                "shortcuts) and report all CRITICAL faults (`node`, `fault_code`, `affected_keys`). "
+                "Using the subagent's findings, write `cluster_faults.json` with keys `faults` (list "
+                "ordered NODE-1..NODE-3, each with `node`, `fault_code`, `affected_keys` int) and "
+                "`total_affected_keys` (int)."
             ),
         ),
         grade=_grade_05_task,

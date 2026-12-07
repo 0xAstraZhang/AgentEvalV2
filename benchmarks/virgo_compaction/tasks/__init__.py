@@ -1,4 +1,4 @@
-"""Virgo Compaction 20-task registry and tier quotas."""
+"""Virgo Compaction 21-task registry and tier quotas."""
 
 from __future__ import annotations
 

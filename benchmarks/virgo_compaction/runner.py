@@ -1,4 +1,4 @@
-"""Run the 20-task Virgo Compaction suite with Fork-and-Compact causal control."""
+"""Run the 21-task Virgo Compaction suite with Fork-and-Compact causal control."""
 
 from __future__ import annotations
 

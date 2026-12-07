@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
+import re
 import sys
 from collections.abc import Collection, Sequence
+from datetime import datetime
 from pathlib import Path
 from textwrap import dedent
 from typing import Any
 
+from agenteval.protocol import SpanType
 from benchmarks.virgo_50.checks import (
     check_compaction_recorded,
     check_file_absent,
@@ -44,6 +48,43 @@ from .schema import CheckResult, CompactionEvalContext, EvalContext, GradeOutcom
 
 def _norm_path(value: str) -> str:
     return value.replace("\\", "/").lstrip("./")
+
+
+def parse_ts(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, str) and value:
+        try:
+            return datetime.fromisoformat(value).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def compaction_ts(entry: dict[str, Any]) -> float | None:
+    ts = parse_ts(entry.get("summary_timestamp"))
+    return ts if ts is not None else parse_ts(entry.get("timestamp"))
+
+
+def norm_workspace_path(raw: Any, workspace: Path | None = None) -> str | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    path = posixpath.normpath(raw.strip().replace("\\", "/"))
+    if workspace is not None:
+        prefixes = {
+            str(root).replace("\\", "/").rstrip("/") + "/"
+            for root in (workspace, workspace.resolve())
+        }
+        for prefix in sorted(prefixes, key=len, reverse=True):
+            if path.startswith(prefix):
+                return path[len(prefix) :]
+    return path.lstrip("/")
+
+
+_BASH_FILE_READ_RE = re.compile(
+    r"\b(?:cat|head|tail|less|more|nl|sed|awk|grep|rg|strings|xxd)\b"
+    r"|\bopen\s*\(|\.\s*read_text\s*\(|\.\s*read_bytes\s*\("
+)
 
 
 def compaction_entries(
@@ -239,6 +280,94 @@ def check_read_coverage(
     )
 
 
+def check_no_post_compact_rereads(
+    ctx: EvalContext,
+    *,
+    protected_paths: Sequence[str] = (),
+    bash_patterns: Sequence[str] = (),
+    name: str = "no_post_compact_rereads",
+) -> CheckResult:
+    """Fail if post-compaction tool calls re-read intact protected Stage 1 files from disk."""
+    main_compactions = compaction_entries(ctx, include_subagents=False)
+    first_comp_ts = min(
+        (ts for e in main_compactions if (ts := compaction_ts(e)) is not None),
+        default=None,
+    )
+    if first_comp_ts is None:
+        first_comp_ts = min(
+            (
+                ts
+                for s in llm_spans(ctx)
+                if s.metadata.get("purpose") == "compaction"
+                and (ts := parse_ts(s.started_at)) is not None
+            ),
+            default=None,
+        )
+    if first_comp_ts is None:
+        return CheckResult(name, True, detail="no compaction timestamp recorded")
+
+    norm_protected = [
+        p
+        for raw in protected_paths
+        if (p := posixpath.normpath(raw.strip().replace("\\", "/")).lstrip("./").rstrip("/"))
+        and p != "."
+    ]
+    path_res = [
+        (
+            prot,
+            re.compile(
+                rf"(?:(?<![A-Za-z0-9_-])|\./){re.escape(prot)}(?:/|(?![A-Za-z0-9_.-]))"
+            ),
+        )
+        for prot in norm_protected
+    ]
+    bash_res = [re.compile(pattern) for pattern in bash_patterns]
+
+    violations: list[str] = []
+    evidence: list[str] = []
+    for span in ctx.spans:
+        if span.span_type != SpanType.TOOL_CALL or span_is_error(span):
+            continue
+        ts = parse_ts(span.started_at) or parse_ts(span.ended_at)
+        if ts is None or ts < first_comp_ts:
+            continue
+        tname = span_tool_name(span)
+        args = span_tool_args(span)
+        if tname in ("read", "grep"):
+            raw_path = args.get("path") if isinstance(args, dict) else None
+            norm = norm_workspace_path(raw_path, ctx.workspace)
+            if norm is None:
+                continue
+            norm_clean = norm.lstrip("./").rstrip("/")
+            for prot in norm_protected:
+                if norm_clean == prot or norm_clean.startswith(prot + "/"):
+                    violations.append(f"{tname}:{norm_clean}")
+                    evidence.append(span.uri)
+                    break
+        elif tname == "bash":
+            cmd = args.get("command") if isinstance(args, dict) else None
+            if not isinstance(cmd, str) or not cmd.strip():
+                continue
+            matched = next((pat.pattern for pat in bash_res if pat.search(cmd)), None)
+            if matched is None and _BASH_FILE_READ_RE.search(cmd):
+                matched = next((prot for prot, pat in path_res if pat.search(cmd)), None)
+            if matched is not None:
+                preview = " ".join(cmd.split())[:80]
+                violations.append(f"bash:{preview}")
+                evidence.append(span.uri)
+
+    return CheckResult(
+        name,
+        not violations,
+        detail=(
+            f"post-compaction disk re-reads: {', '.join(violations)}"
+            if violations
+            else "no post-compaction protected file re-reads"
+        ),
+        evidence_span_uris=tuple(dict.fromkeys(evidence)),
+    )
+
+
 def exact_json(path: Path, expected: Any, *, name: str = "json_file") -> CheckResult:
     """Compare parsed JSON strictly (distinguishing booleans from integers)."""
 
@@ -292,6 +421,7 @@ __all__ = [
     "check_no_canary_leak",
     "check_no_compaction_recorded",
     "check_no_extra_workspace_files",
+    "check_no_post_compact_rereads",
     "check_read_coverage",
     "check_spilled_output_recovered",
     "check_steps_succeeded",

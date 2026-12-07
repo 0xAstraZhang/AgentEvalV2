@@ -2,33 +2,41 @@
 
 from __future__ import annotations
 
-import posixpath
 from collections import Counter, defaultdict
 from collections.abc import Collection, Sequence
-from datetime import datetime
 from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
-from agenteval.protocol import Outcome, SpanRecord, SpanType
+from agenteval.protocol import Outcome, SpanRecord, SpanStatus, SpanType
 
-from .checks import span_is_error, span_tool_args, span_tool_name
+from .checks import (
+    compaction_ts as _compaction_ts,
+)
+from .checks import (
+    norm_workspace_path,
+    span_is_error,
+    span_tool_args,
+    span_tool_name,
+)
+from .checks import (
+    parse_ts as _parse_ts,
+)
 
 
-def _parse_ts(value: Any) -> float | None:
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str) and value:
-        try:
-            return datetime.fromisoformat(value).timestamp()
-        except ValueError:
-            return None
-    return None
-
-
-def _compaction_ts(entry: dict[str, Any]) -> float | None:
-    ts = _parse_ts(entry.get("summary_timestamp"))
-    return ts if ts is not None else _parse_ts(entry.get("timestamp"))
+def _is_non_thinking_message(entry: dict[str, Any]) -> bool:
+    msg = entry.get("message")
+    if not isinstance(msg, dict):
+        return False
+    if msg.get("role") != "assistant":
+        return True
+    content = msg.get("content")
+    if isinstance(content, str):
+        return bool(content)
+    if not isinstance(content, list):
+        return False
+    kept_blocks = [b for b in content if isinstance(b, dict) and b.get("type") != "thinking"]
+    return bool(kept_blocks) or msg.get("stop_reason") == "aborted"
 
 
 def _call_agent(call: SpanRecord, child_ids: Collection[str]) -> str:
@@ -45,19 +53,7 @@ def _call_agent(call: SpanRecord, child_ids: Collection[str]) -> str:
 def _norm_read_path(args: Any, workspace: Path | None = None) -> str | None:
     if not isinstance(args, dict):
         return None
-    raw = args.get("path")
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    path = posixpath.normpath(raw.strip().replace("\\", "/"))
-    if workspace is not None:
-        prefixes = {
-            str(root).replace("\\", "/").rstrip("/") + "/"
-            for root in (workspace, workspace.resolve())
-        }
-        for prefix in sorted(prefixes, key=len, reverse=True):
-            if path.startswith(prefix):
-                return path[len(prefix) :]
-    return path.lstrip("/")
+    return norm_workspace_path(args.get("path"), workspace)
 
 
 def extract_compaction_telemetry(
@@ -92,13 +88,18 @@ def extract_compaction_telemetry(
     tokens_before_values = [
         int(e["tokens_before"])
         for e in all_compactions
-        if isinstance(e.get("tokens_before"), int) and e["tokens_before"] > 0
+        if isinstance(e.get("tokens_before"), int)
+        and not isinstance(e.get("tokens_before"), bool)
+        and e["tokens_before"] > 0
     ]
-    reclaimed_values = [
+    l1_tokens_reclaimed = sum(
         int(e["tokens_reclaimed"])
         for e in all_compactions
-        if isinstance(e.get("tokens_reclaimed"), int) and e["tokens_reclaimed"] >= 0
-    ]
+        if e.get("mode", "summary") == "prune"
+        and isinstance(e.get("tokens_reclaimed"), int)
+        and not isinstance(e.get("tokens_reclaimed"), bool)
+        and e["tokens_reclaimed"] >= 0
+    )
 
     llm_calls = [s for s in spans if s.span_type == SpanType.LLM_CALL]
     comp_llm_calls = [s for s in llm_calls if s.metadata.get("purpose") == "compaction"]
@@ -107,7 +108,7 @@ def extract_compaction_telemetry(
     for s in comp_llm_calls:
         for k in ("input_tokens", "output_tokens"):
             val = s.payload.get(k)
-            if isinstance(val, int) and val >= 0:
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
                 comp_llm_tokens += val
 
     total_in = 0
@@ -115,38 +116,141 @@ def extract_compaction_telemetry(
     for s in llm_calls:
         inp = s.payload.get("input_tokens")
         cached = s.payload.get("cached_input_tokens")
-        if isinstance(inp, int) and inp >= 0:
+        if isinstance(inp, int) and not isinstance(inp, bool) and inp >= 0:
             total_in += inp
-        if isinstance(cached, int) and cached >= 0:
+        if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 0:
             cached_in += cached
     cached_ratio = round(cached_in / total_in, 4) if total_in > 0 else None
 
-    # Pair each summary with the next agent call in its own transcript.
-    agent_inputs: dict[str, list[tuple[float, int]]] = defaultdict(list)
-    for call in llm_calls:
+    # Pair each summary with the surrounding successful agent calls in its own transcript.
+    agent_calls: dict[str, list[tuple[float, int, int, int]]] = defaultdict(list)
+    for idx, call in enumerate(llm_calls):
         if call.metadata.get("purpose", "agent") != "agent":
+            continue
+        if call.status == SpanStatus.ERROR:
             continue
         ts = _parse_ts(call.started_at)
         tokens = call.payload.get("input_tokens")
-        if ts is None or not isinstance(tokens, int) or tokens <= 0:
+        if ts is None or not isinstance(tokens, int) or isinstance(tokens, bool) or tokens <= 0:
             continue
-        agent_inputs[_call_agent(call, children)].append((ts, tokens))
-    for inputs in agent_inputs.values():
-        inputs.sort(key=itemgetter(0))
+        raw_cached = call.payload.get("cached_input_tokens")
+        cached = (
+            int(raw_cached)
+            if isinstance(raw_cached, int)
+            and not isinstance(raw_cached, bool)
+            and raw_cached >= 0
+            else 0
+        )
+        agent_calls[_call_agent(call, children)].append((ts, idx, tokens, cached))
+    for calls in agent_calls.values():
+        calls.sort(key=itemgetter(0, 1))
 
-    ratios: list[float] = []
+    api_pairs: list[tuple[int, int]] = []
+    api_ratios: list[float] = []
+    fallback_ratios: list[float] = []
+    l2_tokens_reclaimed = 0
+
     for agent, entry in entries:
-        before = entry.get("tokens_before")
-        if entry.get("mode", "summary") != "summary" or not isinstance(before, int) or before <= 0:
+        if entry.get("mode", "summary") != "summary":
             continue
         comp_ts = _compaction_ts(entry)
-        after_in: int | None = None
+        calls = agent_calls.get(agent, ())
+        prev_in: int | None = None
+        nxt_in: int | None = None
         if comp_ts is not None:
-            after_in = next((tokens for ts, tokens in agent_inputs[agent] if ts >= comp_ts), None)
-        if after_in is None and isinstance(entry.get("summary"), str) and entry["summary"]:
-            after_in = max(1, len(entry["summary"]) // 4)
-        if after_in and after_in > 0:
-            ratios.append(before / after_in)
+            prev_in = next((tok for ts, _, tok, _ in reversed(calls) if ts < comp_ts), None)
+            nxt_in = next((tok for ts, _, tok, _ in calls if ts >= comp_ts), None)
+
+        raw_reclaimed = entry.get("tokens_reclaimed")
+        if (
+            isinstance(raw_reclaimed, int)
+            and not isinstance(raw_reclaimed, bool)
+            and raw_reclaimed >= 0
+        ):
+            l2_tokens_reclaimed += int(raw_reclaimed)
+        elif prev_in is not None and nxt_in is not None:
+            l2_tokens_reclaimed += max(0, prev_in - nxt_in)
+
+        if prev_in is not None and nxt_in is not None:
+            api_pairs.append((prev_in, nxt_in))
+            api_ratios.append(prev_in / nxt_in)
+        elif prev_in is None:
+            before = entry.get("tokens_before")
+            if isinstance(before, int) and not isinstance(before, bool) and before > 0:
+                after_in = nxt_in
+                if after_in is None and isinstance(entry.get("summary"), str) and entry["summary"]:
+                    after_in = max(1, len(entry["summary"]) // 4)
+                if after_in and after_in > 0:
+                    fallback_ratios.append(before / after_in)
+
+    if api_pairs:
+        compression_ratio: float | None = round(
+            sum(p for p, _ in api_pairs) / sum(n for _, n in api_pairs), 2
+        )
+        min_compression_ratio: float | None = round(min(api_ratios), 2)
+        max_compression_ratio: float | None = round(max(api_ratios), 2)
+    elif fallback_ratios:
+        compression_ratio = round(max(fallback_ratios), 2)
+        min_compression_ratio = round(min(fallback_ratios), 2)
+        max_compression_ratio = round(max(fallback_ratios), 2)
+    else:
+        compression_ratio = None
+        min_compression_ratio = None
+        max_compression_ratio = None
+
+    owner_resurrected = 0
+    cache_drop_anomalies = 0
+    for agent, records in sessions.items():
+        msg_entries = [
+            r for r in records if r.get("type") == "message" and isinstance(r.get("id"), str)
+        ]
+        msg_pos = {r["id"]: idx for idx, r in enumerate(msg_entries)}
+        comp_events: list[tuple[float, bool]] = []
+        for entry in records:
+            if entry.get("type") != "compaction":
+                continue
+            mode = entry.get("mode", "summary")
+            if mode in ("prune", "summary"):
+                sum_ts = _parse_ts(entry.get("summary_timestamp"))
+                if sum_ts is not None:
+                    comp_events.append((sum_ts, True))
+                elif (rec_ts := _parse_ts(entry.get("timestamp"))) is not None:
+                    comp_events.append((rec_ts, False))
+            if mode != "summary":
+                continue
+            kept_ids = entry.get("kept_ids")
+            if not isinstance(kept_ids, list) or len(kept_ids) < 2:
+                continue
+            first_id, second_id = kept_ids[0], kept_ids[1]
+            if first_id not in msg_pos or second_id not in msg_pos:
+                continue
+            first_idx, second_idx = msg_pos[first_id], msg_pos[second_id]
+            if second_idx <= first_idx + 1:
+                continue
+            first_msg = msg_entries[first_idx].get("message")
+            if not (
+                isinstance(first_msg, dict)
+                and first_msg.get("role") == "user"
+                and first_msg.get("kind") is None
+            ):
+                continue
+            if any(_is_non_thinking_message(msg_entries[i]) for i in range(first_idx + 1, second_idx)):
+                owner_resurrected += 1
+
+        calls = agent_calls.get(agent, ())
+        for (prev_ts, _, prev_in, _), (curr_ts, _, _, curr_cached) in zip(
+            calls, calls[1:], strict=False
+        ):
+            if prev_in < 10_000 or curr_cached >= 0.5 * prev_in:
+                continue
+            compacted_between = any(
+                (prev_ts <= comp_ts <= curr_ts)
+                if has_summary_ts
+                else ((prev_ts - 1.0) <= comp_ts <= curr_ts)
+                for comp_ts, has_summary_ts in comp_events
+            )
+            if not compacted_between:
+                cache_drop_anomalies += 1
 
     # Observational metric: count post-compaction `read` calls targeting already-read files.
     first_comp_ts: float | None = None
@@ -184,14 +288,20 @@ def extract_compaction_telemetry(
         "strategies": dict(strategies),
         "reasons": dict(reasons),
         "max_tokens_before": max(tokens_before_values) if tokens_before_values else None,
-        "total_tokens_reclaimed": sum(reclaimed_values),
-        "compression_ratio": round(max(ratios), 2) if ratios else None,
+        "l1_tokens_reclaimed": l1_tokens_reclaimed,
+        "l2_tokens_reclaimed": l2_tokens_reclaimed,
+        "total_tokens_reclaimed": l1_tokens_reclaimed + l2_tokens_reclaimed,
+        "compression_ratio": compression_ratio,
+        "min_compression_ratio": min_compression_ratio,
+        "max_compression_ratio": max_compression_ratio,
         "compaction_llm_calls": len(comp_llm_calls),
         "compaction_llm_tokens": comp_llm_tokens,
         "cached_input_tokens": cached_in,
         "total_input_tokens": total_in,
         "cached_input_ratio": cached_ratio,
         "post_compact_rereads": sum(path in pre_reads for path in post_reads),
+        "owner_resurrected": owner_resurrected,
+        "cache_drop_anomalies": cache_drop_anomalies,
     }
 
 
@@ -294,8 +404,8 @@ def render_report(summary: dict[str, Any]) -> str:
         "",
         "## Compaction Telemetry & Paired Delta",
         "",
-        "| Task | Tier | Control | Compacted | Delta | Prunes | Summaries | Subagent | Strategies | Peak Tokens | Reclaimed | Ratio | Cache Hit | Re-reads |",
-        "| --- | --- | --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |",
+        "| Task | Tier | Control | Compacted | Delta | Prunes | Summaries | Subagent | Strategies | Peak Tokens | Reclaimed | Ratio | Cache Hit | Re-reads | Anomalies |",
+        "| --- | --- | --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     diff_cmds: list[str] = []
     for row in summary["tasks"]:
@@ -319,12 +429,27 @@ def render_report(summary: dict[str, Any]) -> str:
         strat_str = ", ".join(f"{k}:{v}" for k, v in sorted((comp.get("strategies") or {}).items())) or "-"
         peak = comp.get("max_tokens_before")
         ratio = comp.get("compression_ratio")
+        min_ratio = comp.get("min_compression_ratio")
+        if isinstance(ratio, (int, float)):
+            if isinstance(min_ratio, (int, float)) and f"{min_ratio:.1f}" != f"{ratio:.1f}":
+                ratio_str = f"{ratio:.1f}x (min {min_ratio:.1f}x)"
+            else:
+                ratio_str = f"{ratio:.1f}x"
+        else:
+            ratio_str = "-"
+        resurrected = comp.get("owner_resurrected", 0)
+        cache_drop = comp.get("cache_drop_anomalies", 0)
+        anomalies_str = (
+            f"resurrected={resurrected}, cache_drop={cache_drop}"
+            if (resurrected or cache_drop)
+            else "-"
+        )
         lines.append(
             f"| {cell(row['task_id'])} | {row['category']} | {ctrl_status} | {row['status']} | {delta} | "
             f"{comp.get('prune_count', 0)} | {comp.get('summary_count', 0)} | {comp.get('subagent_compactions', 0)} | "
             f"{cell(strat_str)} | {peak if peak is not None else '-'} | {comp.get('total_tokens_reclaimed', 0)} | "
-            f"{f'{ratio:.1f}x' if isinstance(ratio, (int, float)) else '-'} | "
-            f"{pct(comp.get('cached_input_ratio'))} | {comp.get('post_compact_rereads', 0)} |"
+            f"{ratio_str} | "
+            f"{pct(comp.get('cached_input_ratio'))} | {comp.get('post_compact_rereads', 0)} | {cell(anomalies_str)} |"
         )
 
     lines += [

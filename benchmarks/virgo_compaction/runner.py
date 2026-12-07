@@ -38,7 +38,7 @@ from agenteval.protocol.redaction import RedactionConfig, Redactor
 from agenteval.storage import AgentEvalStore
 
 from .checkpoints import restore_checkpoint, snapshot_checkpoint, update_checkpoint_meta
-from .checks import span_tool_result
+from .checks import check_no_compaction_recorded, span_tool_result
 from .schema import (
     TIER_QUOTAS,
     BranchName,
@@ -575,6 +575,8 @@ def _finalize_branch(
             branch,
         )
         outcome = branch_task.grade(ctx)
+        if branch == "control" and task.fork is not None and task.fork.run_control:
+            outcome = GradeOutcome([*outcome.checks, check_no_compaction_recorded(ctx)])
         if extra_checks and task.fork is not None and task.fork.compaction_checks is not None:
             outcome = GradeOutcome([*outcome.checks, *task.fork.compaction_checks(ctx)])
         if harness_error:
@@ -609,7 +611,9 @@ def _finalize_branch(
         for s in records
         if isinstance(s, SpanRecord)
     ]
-    comp_telemetry = extract_compaction_telemetry(session, spans, subagent_sessions)
+    comp_telemetry = extract_compaction_telemetry(
+        session, spans, subagent_sessions, workspace=ws.workspace
+    )
 
     start, end = main[0], main[-1]
     metadata: dict[str, Any] = {
@@ -982,8 +986,8 @@ def run_task(task: CompactionTaskSpec, options: _RunOptions) -> dict[str, Any]:
             results=treat_results,
             session_dir=session_dir_treat,
             timed_out=treat_timed_out,
-            started_mono=treat_started if hydrated_from_disk else started,
-            start_time_iso=treat_time_iso if hydrated_from_disk else start_time,
+            started_mono=treat_started,
+            start_time_iso=treat_time_iso,
             tid=tid,
             branch="compacted",
             group_name=options.group_name,
@@ -993,6 +997,7 @@ def run_task(task: CompactionTaskSpec, options: _RunOptions) -> dict[str, Any]:
             extra_checks=True,
             control_trajectory_id=ctrl_tid,
         )
+        row["prefix_duration_s"] = round(sum(r.duration_s for r in prefix_results), 4)
         if control_summary is not None:
             row["control"] = control_summary
         if options.keep_temp:

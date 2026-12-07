@@ -133,10 +133,9 @@ def make_cjk_incident_shard(
     target_chars: int,
     embedded_lines: Mapping[float, str] | None = None,
 ) -> str:
-    """Generate realistic bilingual Chinese/English SRE incident logs (~1.5 chars/tok CJK)."""
+    """Generate bilingual Chinese/English SRE incident logs of roughly ``target_chars``."""
     rng = random.Random(seed)
     embedded = dict(embedded_lines or {})
-    # Each line ~68 chars (~35-42 CJK+ASCII tokens).
     line_count = max(12, min(1400, target_chars // 68))
     inserts: dict[int, str] = {}
     for frac, text in embedded.items():
@@ -218,8 +217,8 @@ def make_stream_stage_step(
     Prompts >32KB are automatically piped via stdin by ``runner.py`` (no macOS ARG_MAX issue).
     """
     if cjk:
-        # ~1.5 chars/token average across mixed Chinese+ASCII -> chars ~= target_tokens * 1.65
-        total_chars = int(target_tokens * 1.65)
+        # Bilingual structured incident logs budget ~1.2 chars/token for the shard generator.
+        total_chars = int(target_tokens * 1.20)
         chunks = max(1, (total_chars + 65000) // 65000)
         per_chunk = total_chars // chunks
         body_parts: list[str] = []
@@ -240,8 +239,8 @@ def make_stream_stage_step(
             )
         body = "\n".join(body_parts)
     else:
-        # ASCII ~4 bytes/token -> bytes ~= target_tokens * 4.15
-        total_bytes = int(target_tokens * 4.15)
+        # Structured ASCII telemetry logs budget ~2.1 bytes/token for the shard generator.
+        total_bytes = int(target_tokens * 2.10)
         chunks = max(1, (total_bytes + 120000) // 120000)
         per_chunk = total_bytes // chunks
         body_parts = []

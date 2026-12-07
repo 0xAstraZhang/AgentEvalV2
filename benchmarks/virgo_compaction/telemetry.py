@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from collections import Counter
-from collections.abc import Sequence
+import posixpath
+from collections import Counter, defaultdict
+from collections.abc import Collection, Sequence
 from datetime import datetime
+from operator import itemgetter
+from pathlib import Path
 from typing import Any
 
 from agenteval.protocol import Outcome, SpanRecord, SpanType
@@ -23,52 +26,82 @@ def _parse_ts(value: Any) -> float | None:
     return None
 
 
-def _norm_read_path(args: Any) -> str | None:
+def _compaction_ts(entry: dict[str, Any]) -> float | None:
+    ts = _parse_ts(entry.get("summary_timestamp"))
+    return ts if ts is not None else _parse_ts(entry.get("timestamp"))
+
+
+def _call_agent(call: SpanRecord, child_ids: Collection[str]) -> str:
+    for agent_id in child_ids:
+        if call.trajectory_id.endswith(f"--{agent_id}"):
+            return agent_id
+    # The importer also records the agent when it disambiguates a child trajectory ID.
+    if agent := call.metadata.get("agent"):
+        return agent
+    _, separator, suffix = call.trajectory_id.rpartition("--")
+    return suffix if separator and suffix.startswith("subagent-") else "main"
+
+
+def _norm_read_path(args: Any, workspace: Path | None = None) -> str | None:
     if not isinstance(args, dict):
         return None
     raw = args.get("path")
     if not isinstance(raw, str) or not raw.strip():
         return None
-    return raw.strip().replace("\\", "/").lstrip("./")
+    path = posixpath.normpath(raw.strip().replace("\\", "/"))
+    if workspace is not None:
+        prefixes = {
+            str(root).replace("\\", "/").rstrip("/") + "/"
+            for root in (workspace, workspace.resolve())
+        }
+        for prefix in sorted(prefixes, key=len, reverse=True):
+            if path.startswith(prefix):
+                return path[len(prefix) :]
+    return path.lstrip("/")
 
 
 def extract_compaction_telemetry(
     session_records: Sequence[dict[str, Any]],
     spans: Sequence[SpanRecord],
     subagent_records: dict[str, list[dict[str, Any]]] | None = None,
+    *,
+    workspace: Path | None = None,
 ) -> dict[str, Any]:
     """Extract structured compaction, cache, and post-compaction re-read metrics."""
-    main_compactions = [e for e in session_records if e.get("type") == "compaction"]
-    sub_compactions = [
-        e
-        for records in (subagent_records or {}).values()
+    children = subagent_records or {}
+    sessions = {"main": session_records, **children}
+    entries = [
+        (agent, e)
+        for agent, records in sessions.items()
         for e in records
         if e.get("type") == "compaction"
     ]
+    main_compactions = [e for agent, e in entries if agent == "main"]
+    sub_compactions = [e for agent, e in entries if agent != "main"]
+    all_compactions = [*main_compactions, *sub_compactions]
 
     prune_count = sum(e.get("mode", "summary") == "prune" for e in main_compactions)
     summary_count = sum(e.get("mode", "summary") == "summary" for e in main_compactions)
     strategies = Counter(
         str(e["strategy"])
-        for e in main_compactions
+        for e in all_compactions
         if e.get("mode", "summary") == "summary" and e.get("strategy")
     )
-    reasons = Counter(str(e["reason"]) for e in main_compactions if e.get("reason"))
+    reasons = Counter(str(e["reason"]) for e in all_compactions if e.get("reason"))
 
     tokens_before_values = [
         int(e["tokens_before"])
-        for e in main_compactions
+        for e in all_compactions
         if isinstance(e.get("tokens_before"), int) and e["tokens_before"] > 0
     ]
     reclaimed_values = [
         int(e["tokens_reclaimed"])
-        for e in main_compactions
+        for e in all_compactions
         if isinstance(e.get("tokens_reclaimed"), int) and e["tokens_reclaimed"] >= 0
     ]
 
     llm_calls = [s for s in spans if s.span_type == SpanType.LLM_CALL]
     comp_llm_calls = [s for s in llm_calls if s.metadata.get("purpose") == "compaction"]
-    agent_llm_calls = [s for s in llm_calls if s.metadata.get("purpose", "agent") == "agent"]
 
     comp_llm_tokens = 0
     for s in comp_llm_calls:
@@ -88,22 +121,28 @@ def extract_compaction_telemetry(
             cached_in += cached
     cached_ratio = round(cached_in / total_in, 4) if total_in > 0 else None
 
-    # Estimate compression ratio using summary `tokens_before` vs next agent LLM call `input_tokens`.
-    ratios: list[float] = []
-    summary_entries = [e for e in main_compactions if e.get("mode", "summary") == "summary"]
-    for entry in summary_entries:
-        before = entry.get("tokens_before")
-        if not isinstance(before, int) or before <= 0:
+    # Pair each summary with the next agent call in its own transcript.
+    agent_inputs: dict[str, list[tuple[float, int]]] = defaultdict(list)
+    for call in llm_calls:
+        if call.metadata.get("purpose", "agent") != "agent":
             continue
-        comp_ts = _parse_ts(entry.get("summary_timestamp")) or _parse_ts(entry.get("timestamp"))
+        ts = _parse_ts(call.started_at)
+        tokens = call.payload.get("input_tokens")
+        if ts is None or not isinstance(tokens, int) or tokens <= 0:
+            continue
+        agent_inputs[_call_agent(call, children)].append((ts, tokens))
+    for inputs in agent_inputs.values():
+        inputs.sort(key=itemgetter(0))
+
+    ratios: list[float] = []
+    for agent, entry in entries:
+        before = entry.get("tokens_before")
+        if entry.get("mode", "summary") != "summary" or not isinstance(before, int) or before <= 0:
+            continue
+        comp_ts = _compaction_ts(entry)
         after_in: int | None = None
         if comp_ts is not None:
-            for call in agent_llm_calls:
-                call_ts = _parse_ts(call.started_at)
-                inp = call.payload.get("input_tokens")
-                if call_ts is not None and call_ts >= comp_ts - 0.5 and isinstance(inp, int) and inp > 0:
-                    after_in = inp
-                    break
+            after_in = next((tokens for ts, tokens in agent_inputs[agent] if ts >= comp_ts), None)
         if after_in is None and isinstance(entry.get("summary"), str) and entry["summary"]:
             after_in = max(1, len(entry["summary"]) // 4)
         if after_in and after_in > 0:
@@ -111,34 +150,32 @@ def extract_compaction_telemetry(
 
     # Observational metric: count post-compaction `read` calls targeting already-read files.
     first_comp_ts: float | None = None
-    if main_compactions:
-        ts_candidates = [
-            ts
-            for e in main_compactions
-            if (ts := _parse_ts(e.get("summary_timestamp")) or _parse_ts(e.get("timestamp")))
-            is not None
-        ]
-        if ts_candidates:
-            first_comp_ts = min(ts_candidates)
-    elif comp_llm_calls:
-        ts_candidates = [ts for s in comp_llm_calls if (ts := _parse_ts(s.started_at)) is not None]
-        if ts_candidates:
-            first_comp_ts = min(ts_candidates)
+    for compactions in (main_compactions, sub_compactions):
+        first_comp_ts = min(
+            (ts for e in compactions if (ts := _compaction_ts(e)) is not None), default=None
+        )
+        if first_comp_ts is not None:
+            break
+    else:
+        first_comp_ts = min(
+            (ts for s in comp_llm_calls if (ts := _parse_ts(s.started_at)) is not None),
+            default=None,
+        )
 
     pre_reads: set[str] = set()
-    post_rereads = 0
+    post_reads: list[str] = []
     if first_comp_ts is not None:
         for s in spans:
             if s.span_type != SpanType.TOOL_CALL or span_tool_name(s) != "read" or span_is_error(s):
                 continue
-            path = _norm_read_path(span_tool_args(s))
+            path = _norm_read_path(span_tool_args(s), workspace)
             ts = _parse_ts(s.started_at) or _parse_ts(s.ended_at)
             if path is None or ts is None:
                 continue
             if ts < first_comp_ts:
                 pre_reads.add(path)
-            elif path in pre_reads:
-                post_rereads += 1
+            else:
+                post_reads.append(path)
 
     return {
         "prune_count": prune_count,
@@ -154,7 +191,7 @@ def extract_compaction_telemetry(
         "cached_input_tokens": cached_in,
         "total_input_tokens": total_in,
         "cached_input_ratio": cached_ratio,
-        "post_compact_rereads": post_rereads,
+        "post_compact_rereads": sum(path in pre_reads for path in post_reads),
     }
 
 

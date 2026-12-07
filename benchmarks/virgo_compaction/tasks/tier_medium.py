@@ -814,7 +814,7 @@ MEDIUM_TASKS: tuple[CompactionTaskSpec, ...] = (
                 stage_label="MID-2",
                 instruction="Stage 2. Extract any `SEGMENT_FACT` markers from this first transcript block and acknowledge briefly.",
                 seed=1210,
-                target_tokens=115_000,
+                target_tokens=155_000,
                 embedded_blocks={
                     0.08: "2026-03-10T01:01:00Z level=CRITICAL SEGMENT_FACT slot=head_code value=SEG-HEAD-104 weight=100",
                     0.82: "2026-03-10T04:19:00Z level=CRITICAL SEGMENT_FACT slot=early_mid_code value=SEG-EMID-287 weight=250",
@@ -824,7 +824,7 @@ MEDIUM_TASKS: tuple[CompactionTaskSpec, ...] = (
                 stage_label="MID-3",
                 instruction="Stage 3. Extract any `SEGMENT_FACT` markers from this second transcript block and acknowledge briefly.",
                 seed=1220,
-                target_tokens=115_000,
+                target_tokens=155_000,
                 embedded_blocks={
                     0.22: "2026-03-10T08:42:00Z level=CRITICAL SEGMENT_FACT slot=late_mid_code value=SEG-LMID-619 weight=375",
                     0.91: "2026-03-10T11:55:00Z level=CRITICAL SEGMENT_FACT slot=tail_code value=SEG-TAIL-852 weight=125",

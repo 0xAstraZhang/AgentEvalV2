@@ -88,6 +88,23 @@ def check_compaction_contract(
     return CheckResult(name, passed, detail=detail)
 
 
+def check_no_compaction_recorded(
+    ctx: EvalContext,
+    *,
+    include_subagents: bool = True,
+    name: str = "control_uncompacted",
+) -> CheckResult:
+    """Require zero prune or summary entries across the Control transcripts."""
+    return check_compaction_contract(
+        ctx,
+        modes=("summary", "prune"),
+        min_count=0,
+        max_count=0,
+        include_subagents=include_subagents,
+        name=name,
+    )
+
+
 def check_subagent_compaction_recorded(
     ctx: CompactionEvalContext,
     *,
@@ -273,6 +290,7 @@ __all__ = [
     "check_file_unchanged",
     "check_json_file",
     "check_no_canary_leak",
+    "check_no_compaction_recorded",
     "check_no_extra_workspace_files",
     "check_read_coverage",
     "check_spilled_output_recovered",

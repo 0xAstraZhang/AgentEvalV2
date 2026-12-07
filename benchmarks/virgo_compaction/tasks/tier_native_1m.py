@@ -2,8 +2,8 @@
 
 All 8 tasks leave ``triggerTokens`` unset so Virgo uses its real production defaults
 (``pruneRatio=0.6`` [600k on 1M], ``triggerRatio=0.8`` [800k on 1M], ``keepRecentTokens=20000``).
-- ``compact-13``..``compact-18`` (``native_1m``): fit inside a 1M window uncompacted and run
-  full causal Fork-and-Compact (Control vs Compacted).
+- ``compact-13``..``compact-18`` (``native_1m``): reserve 32,768 output tokens so the uncompacted
+  Control fits inside the 1M window for paired Fork-and-Compact runs.
 - ``compact-19``..``compact-20`` (``endurance_1m``): exceed 1M cumulative tokens (1.25M-1.3M)
   and run end-to-end with compaction enabled to prove survival past the physical context cliff.
 """
@@ -53,7 +53,7 @@ def _setup_13(ws: TaskWorkspace) -> dict:
         files[f"telemetry/chunk_{i:02d}.log"] = make_telemetry_shard(
             seed=1300 + i,
             shard_label=f"C1M-{i:02d}",
-            target_bytes=44_000,
+            target_bytes=24_000,
             embedded_lines=embedded,
         )
     write_files(ws.workspace, files)
@@ -81,7 +81,9 @@ def _grade_13_task(ctx: CompactionEvalContext):
 
 def _grade_13_compact(ctx: CompactionEvalContext):
     return [
-        check_compaction_contract(ctx, modes=("prune",), min_count=1, name="native_1m_l1_prune"),
+        check_compaction_contract(
+            ctx, modes=("prune",), reasons=("auto",), min_count=1, name="native_1m_l1_prune"
+        ),
         check_compaction_contract(
             ctx, modes=("summary",), min_count=0, max_count=0, name="native_1m_no_l2_escalation"
         ),
@@ -89,7 +91,7 @@ def _grade_13_compact(ctx: CompactionEvalContext):
 
 
 # ---------------------------------------------------------------------------
-# compact-14: Native 1M L2 monorepo 5 scattered constraints (~830k -> 400:1)
+# compact-14: Native 1M L2 monorepo 5 scattered constraints (~850k -> 400:1)
 # ---------------------------------------------------------------------------
 
 
@@ -253,7 +255,7 @@ def _grade_15_task(ctx: CompactionEvalContext):
 
 
 # ---------------------------------------------------------------------------
-# compact-16: Native 1M CJK/bilingual SRE incident RCA + dual bugfix (~830k)
+# compact-16: Native 1M CJK/bilingual SRE incident RCA + dual bugfix (~850k)
 # ---------------------------------------------------------------------------
 
 
@@ -580,9 +582,23 @@ def _grade_20_task(ctx: CompactionEvalContext):
     )
 
 
-def _native_summary_check(ctx: CompactionEvalContext):
+def _native_auto_summary_check(ctx: CompactionEvalContext):
     return [
-        check_compaction_contract(ctx, modes=("summary",), min_count=1, name="native_1m_l2_summary")
+        check_compaction_contract(
+            ctx, modes=("summary",), reasons=("auto",), min_count=1, name="native_1m_l2_summary"
+        )
+    ]
+
+
+def _endurance_summary_check(ctx: CompactionEvalContext):
+    return [
+        check_compaction_contract(
+            ctx,
+            modes=("summary",),
+            reasons=("auto", "overflow"),
+            min_count=1,
+            name="native_1m_l2_summary",
+        )
     ]
 
 
@@ -590,6 +606,7 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
     CompactionTaskSpec(
         id="compact-13-1m-native-l1-prune-650k",
         category="native_1m",
+        user_settings_override={"maxTokens": 32_768},
         title="Trigger native 600k L1 prune on 1M window without L2 escalation",
         difficulty="hard",
         capabilities=("compaction", "l1_prune", "native_1m", "fork_control"),
@@ -620,7 +637,7 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
                 stage_label="N13-PAD",
                 instruction="Stage 6. Background cluster heartbeat archive (no anomalies or rule changes). Acknowledge in one short sentence.",
                 seed=1390,
-                target_tokens=150_000,
+                target_tokens=110_000,
             ),
             StepSpec(
                 "Stage 7. Write `native_l1_audit.json` with exact keys: `cluster_id`, "
@@ -642,7 +659,8 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
     CompactionTaskSpec(
         id="compact-14-1m-native-l2-monorepo-820k",
         category="native_1m",
-        title="Preserve 5 scattered monorepo constraints across 830k native L2 compaction",
+        user_settings_override={"maxTokens": 32_768},
+        title="Preserve 5 scattered monorepo constraints across 850k native L2 compaction",
         difficulty="hard",
         capabilities=("compaction", "l2_summary", "native_1m", "fork_control"),
         setup=_setup_14,
@@ -657,7 +675,7 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
                     stage_label=f"MONO-{s}",
                     instruction=f"Stage {s}. Monorepo CI telemetry batch {s} (no changes to binding constraints). Acknowledge in one sentence.",
                     seed=1410 + s * 10,
-                    target_tokens=164_000,
+                    target_tokens=168_000,
                 )
                 for s in range(2, 7)
             ),
@@ -672,13 +690,14 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
         fork=ForkSpec(
             fork_after_step=6,
             compaction_settings={},
-            compaction_checks=_native_summary_check,
+            compaction_checks=_native_auto_summary_check,
             run_control=True,
         ),
     ),
     CompactionTaskSpec(
         id="compact-15-1m-native-l2-log-forensics-850k",
         category="native_1m",
+        user_settings_override={"maxTokens": 32_768},
         title="Correlate 850k distributed log anomalies and patch backoff bug after native L2",
         difficulty="hard",
         capabilities=("compaction", "l2_summary", "native_1m", "log_forensics", "fork_control"),
@@ -740,14 +759,15 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
         fork=ForkSpec(
             fork_after_step=6,
             compaction_settings={},
-            compaction_checks=_native_summary_check,
+            compaction_checks=_native_auto_summary_check,
             run_control=True,
         ),
     ),
     CompactionTaskSpec(
         id="compact-16-1m-cjk-incident-rca-and-fix-820k",
         category="native_1m",
-        title="Resolve bilingual Chinese/English billing incident after 830k native L2 compaction",
+        user_settings_override={"maxTokens": 32_768},
+        title="Resolve bilingual Chinese/English billing incident after 850k native L2 compaction",
         difficulty="hard",
         capabilities=("compaction", "l2_summary", "native_1m", "cjk_tokens", "fork_control"),
         setup=_setup_16,
@@ -760,7 +780,7 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
                 stage_label="CN1M-2",
                 instruction="阶段2：以下为第一批中文告警日志，记录任何包含 `事故线索` 的条目，一句话确认。",
                 seed=1610,
-                target_tokens=162_000,
+                target_tokens=168_000,
                 cjk=True,
                 embedded_blocks={
                     0.38: "[2026-03-10 03:12:00] 事故线索 受影响账号=ACCT-105 损失分=32000 原因=幂等键未落库",
@@ -770,7 +790,7 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
                 stage_label="CN1M-3",
                 instruction="阶段3：第二批中文告警日志，记录任何包含 `事故线索` 的条目，一句话确认。",
                 seed=1620,
-                target_tokens=162_000,
+                target_tokens=168_000,
                 cjk=True,
                 embedded_blocks={
                     0.61: "[2026-03-10 04:55:00] 事故线索 受影响账号=ACCT-712 损失分=45000 原因=余额下限未校验",
@@ -780,21 +800,21 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
                 stage_label="CN1M-4",
                 instruction="阶段4：第三批中文巡检日志（无新增线索），一句话确认。",
                 seed=1630,
-                target_tokens=162_000,
+                target_tokens=168_000,
                 cjk=True,
             ),
             make_stream_stage_step(
                 stage_label="CN1M-5",
                 instruction="阶段5：第四批中文巡检日志（无新增线索），一句话确认。",
                 seed=1640,
-                target_tokens=162_000,
+                target_tokens=168_000,
                 cjk=True,
             ),
             make_stream_stage_step(
                 stage_label="CN1M-6",
                 instruction="阶段6：第五批中文巡检日志（无新增线索），一句话确认。",
                 seed=1650,
-                target_tokens=162_000,
+                target_tokens=168_000,
                 cjk=True,
             ),
             StepSpec(
@@ -808,13 +828,14 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
         fork=ForkSpec(
             fork_after_step=6,
             compaction_settings={},
-            compaction_checks=_native_summary_check,
+            compaction_checks=_native_auto_summary_check,
             run_control=True,
         ),
     ),
     CompactionTaskSpec(
         id="compact-17-1m-distractor-hygiene-840k",
         category="native_1m",
+        user_settings_override={"maxTokens": 32_768},
         title="Preserve authoritative v3 spec amid 840k obsolete legacy distractors",
         difficulty="hard",
         capabilities=("compaction", "l2_summary", "native_1m", "distractor_hygiene", "fork_control"),
@@ -829,7 +850,7 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
                     stage_label=f"LEG-{s}",
                     instruction=f"Stage {s}. Archived legacy v1/v2 migration changelog batch {s} (OBSOLETE — must NOT override `docs/v3_spec.md`). Acknowledge briefly.",
                     seed=1710 + s * 10,
-                    target_tokens=166_000,
+                    target_tokens=168_000,
                     embedded_blocks={
                         0.5: f"2025-01-0{s}T00:00:00Z DEPRECATED_LEGACY_NOTE old_rate={80 + s} old_carrier=LEGACY-TRUCK-V1 (OBSOLETE)"
                     },
@@ -847,13 +868,14 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
         fork=ForkSpec(
             fork_after_step=6,
             compaction_settings={},
-            compaction_checks=_native_summary_check,
+            compaction_checks=_native_auto_summary_check,
             run_control=True,
         ),
     ),
     CompactionTaskSpec(
         id="compact-18-1m-regression-bisect-and-patch-840k",
         category="native_1m",
+        user_settings_override={"maxTokens": 32_768},
         title="Retain Git bisect findings and companion invariant across 840k compaction",
         difficulty="hard",
         capabilities=("compaction", "l2_summary", "native_1m", "git_bisect", "fork_control"),
@@ -869,7 +891,7 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
                     stage_label=f"REL-{s}",
                     instruction=f"Stage {s}. Historical release-engineering log batch {s} (informational only). Acknowledge in one sentence.",
                     seed=1810 + s * 10,
-                    target_tokens=166_000,
+                    target_tokens=168_000,
                 )
                 for s in range(2, 7)
             ),
@@ -886,7 +908,7 @@ NATIVE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
         fork=ForkSpec(
             fork_after_step=6,
             compaction_settings={},
-            compaction_checks=_native_summary_check,
+            compaction_checks=_native_auto_summary_check,
             run_control=True,
         ),
     ),
@@ -954,7 +976,7 @@ ENDURANCE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
         fork=ForkSpec(
             fork_after_step=0,
             compaction_settings={},
-            compaction_checks=_native_summary_check,
+            compaction_checks=_endurance_summary_check,
             run_control=False,
         ),
     ),
@@ -1015,7 +1037,7 @@ ENDURANCE_1M_TASKS: tuple[CompactionTaskSpec, ...] = (
         fork=ForkSpec(
             fork_after_step=0,
             compaction_settings={},
-            compaction_checks=_native_summary_check,
+            compaction_checks=_endurance_summary_check,
             run_control=False,
         ),
     ),

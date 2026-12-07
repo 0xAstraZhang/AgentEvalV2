@@ -19,7 +19,7 @@ from agenteval.storage import AgentEvalStore
 ROOT = Path(__file__).resolve().parents[2]
 with pytest.MonkeyPatch.context() as _imports:
     _imports.syspath_prepend(str(ROOT))
-    from benchmarks.virgo_compaction import runner
+    from benchmarks.virgo_compaction import checks, runner
     from benchmarks.virgo_compaction.checkpoints import (
         CHECKPOINT_META,
         restore_checkpoint,
@@ -39,6 +39,7 @@ with pytest.MonkeyPatch.context() as _imports:
         TaskWorkspace,
     )
     from benchmarks.virgo_compaction.tasks import ALL_TASKS, TASKS_BY_ID, validate_registry
+    from benchmarks.virgo_compaction.tasks.tier_native_1m import ENDURANCE_1M_TASKS, NATIVE_1M_TASKS
     from benchmarks.virgo_compaction.telemetry import (
         aggregate_causal_metrics,
         extract_compaction_telemetry,
@@ -93,6 +94,20 @@ def test_setup_steps_fork_bounds_and_json_state(task, tmp_path):
         assert all(isinstance(step, StepSpec) and step.prompt.strip() for step in steps)
         assert (ws.workspace / (task.cwd_rel or ".")).is_dir()
         assert task.fork is not None
+        if task.id.startswith("compact-12-"):
+            assert sum(len(step.prompt) for step in steps[1:3]) > 600_000
+        if task.category == "native_1m":
+            assert task.user_settings_override == {"maxTokens": 32_768}
+            assert task.fork.compaction_settings == {}
+            # Estimate from emitted text using the sampled DeepSeek logs (~2.57 ASCII
+            # chars or 1.70 bilingual chars/token). Leave room for replies and tool calls.
+            prefix_chars = sum(len(s.prompt) for s in steps[: task.fork.fork_after_step])
+            if task.id.startswith("compact-13-"):
+                shard_bytes = sum((ws.workspace / p).stat().st_size for p in state["shards"])
+                assert 609_000 < (prefix_chars + shard_bytes) / 2.57 < 812_000
+            else:
+                chars_per_token = 1.70 if "cjk_tokens" in task.capabilities else 2.57
+                assert 812_000 < prefix_chars / chars_per_token < 967_000
         if task.fork.run_control:
             assert 1 <= task.fork.fork_after_step < len(steps)
         else:
@@ -102,7 +117,8 @@ def test_setup_steps_fork_bounds_and_json_state(task, tmp_path):
     assert not ws.cleanup_callbacks
 
 
-def test_compaction_checks_and_telemetry(tmp_path):
+@pytest.fixture
+def compaction_ctx(tmp_path):
     ws = _workspace(tmp_path)
     task = TASKS_BY_ID["compact-01-l1-prune-without-summary"]
     steps = task.steps(task.setup(ws)) if callable(task.steps) else task.steps
@@ -180,7 +196,7 @@ def test_compaction_checks_and_telemetry(tmp_path):
         },
     ]
     subagents = {"subagent-1": [{"type": "compaction", "mode": "summary", "reason": "auto"}]}
-    ctx = CompactionEvalContext(
+    return CompactionEvalContext(
         task=replace(task, steps=steps),
         workspace=ws.workspace,
         outside_dir=ws.outside_dir,
@@ -204,6 +220,9 @@ def test_compaction_checks_and_telemetry(tmp_path):
         branch="compacted",
     )
 
+
+def test_compaction_checks_and_telemetry(compaction_ctx):
+    ctx = compaction_ctx
     assert check_compaction_contract(ctx, modes=("prune",), min_count=1, max_count=1).passed
     assert not check_compaction_contract(ctx, modes=("summary",), min_count=0, max_count=0).passed
     assert check_compaction_contract(ctx, modes=("summary",), strategies=("in_context",)).passed
@@ -213,7 +232,14 @@ def test_compaction_checks_and_telemetry(tmp_path):
     ).passed
     assert check_spilled_output_recovered(ctx, producer_tool="bash").passed
 
-    metrics = extract_compaction_telemetry(session_records, spans, subagents)
+    empty = replace(ctx, session_records=[], subagent_session_records={})
+    assert checks.check_no_compaction_recorded(empty).passed
+    assert not checks.check_no_compaction_recorded(replace(ctx, subagent_session_records={})).passed
+    child_only = replace(ctx, session_records=[])
+    assert not checks.check_no_compaction_recorded(child_only).passed
+    assert checks.check_no_compaction_recorded(child_only, include_subagents=False).passed
+
+    metrics = extract_compaction_telemetry(ctx.session_records, ctx.spans, ctx.subagent_session_records)
     assert metrics["prune_count"] == 1
     assert metrics["summary_count"] == 1
     assert metrics["subagent_compactions"] == 1
@@ -241,6 +267,140 @@ def test_compaction_checks_and_telemetry(tmp_path):
     assert causal["degradations"] == ["t2"]
     assert causal["rescues"] == ["t3"]
     assert causal["endurance_pass_rate"] == 1.0
+
+
+@pytest.mark.parametrize("task", (*NATIVE_1M_TASKS, *ENDURANCE_1M_TASKS), ids=lambda t: t.id)
+def test_native_compaction_reasons(compaction_ctx, task):
+    mode = "prune" if task.id.startswith("compact-13-") else "summary"
+    for reason in ("auto", "overflow", "manual"):
+        ctx = replace(
+            compaction_ctx,
+            task=task,
+            session_records=[{"type": "compaction", "mode": mode, "reason": reason}],
+        )
+        passed = all(check.passed for check in task.fork.compaction_checks(ctx))
+        assert passed == (reason == "auto" or (reason == "overflow" and not task.fork.run_control))
+
+
+def test_workspace_rereads_at_child_compaction(tmp_path):
+    workspace = tmp_path / "linked"
+    workspace.symlink_to(tmp_path, target_is_directory=True)
+    path = "ledger/discounts.py"
+    paths = [
+        r".\ledger\discounts.py",
+        str(workspace / path),
+        str(workspace.resolve() / path),
+        str(tmp_path.parent / path),
+    ]
+    reads = [
+        SpanRecord(
+            trajectory_id="t--subagent-1" if i == 0 else "t",
+            turn_idx=i,
+            span_id=f"read-{i}",
+            span_type=SpanType.TOOL_CALL,
+            started_at=f"2026-03-10T10:00:0{i}+00:00",
+            payload={"tool_name": "read", "raw_arguments": {"path": p}},
+        )
+        for i, p in enumerate(paths)
+    ]
+    children = {"subagent-1": [{"type": "compaction", "timestamp": reads[1].started_at}]}
+    # The runner supplies main spans first, even when a child read happened earlier.
+    metrics = extract_compaction_telemetry(
+        [], [*reads[1:], reads[0]], children, workspace=workspace
+    )
+    assert metrics["post_compact_rereads"] == 2
+
+
+@pytest.mark.parametrize(
+    ("child_tid", "agent", "expected_ratio"),
+    [
+        ("t--subagent-1", None, 20),
+        ("t--subagent-1-2", "subagent-1", 20),  # Importer disambiguated the child trajectory ID.
+        ("t--subagent-2", None, 100),  # No matching child call: estimate from summary length.
+    ],
+)
+def test_subagent_summary_telemetry(child_tid, agent, expected_ratio):
+    entry = {
+        "type": "compaction",
+        "mode": "summary",
+        "reason": "auto",
+        "strategy": "serialized",
+        "tokens_before": 10_000,
+        "tokens_reclaimed": 8_000,
+        "summary": "x" * 400,
+        "timestamp": "2026-03-10T10:00:05+00:00",
+    }
+    calls = [
+        SpanRecord(
+            trajectory_id=tid,
+            turn_idx=0,
+            span_id=f"llm-{i}",
+            span_type=SpanType.LLM_CALL,
+            started_at=f"2026-03-10T10:00:0{second}+00:00",
+            metadata={"agent": owner} if owner else {},
+            payload={"input_tokens": tokens},
+        )
+        for i, (tid, owner, second, tokens) in enumerate(
+            [
+                ("t--subagent-1", None, 1, 100),
+                ("t--subagent-2", None, 6, 250),
+                ("t", "main", 7, 2_000),
+                (child_tid, agent, 8, 500),
+            ]
+        )
+    ]
+    children = {"subagent-1": [entry], "subagent-2": []}
+    metrics = extract_compaction_telemetry([], calls, children)
+    assert metrics["prune_count"] == metrics["summary_count"] == 0
+    assert metrics["subagent_compactions"] == 1
+    assert metrics["strategies"] == {"serialized": 1}
+    assert metrics["reasons"] == {"auto": 1}
+    assert metrics["max_tokens_before"] == 10_000
+    assert metrics["total_tokens_reclaimed"] == 8_000
+    assert metrics["compression_ratio"] == expected_ratio
+    # The main summary must likewise ignore an earlier child call.
+    assert extract_compaction_telemetry([entry], calls)["compression_ratio"] == 5
+
+
+def test_paired_suffix_timing_and_control_contamination(tmp_path, monkeypatch):
+    elapsed = 0
+
+    def run_step(step, index, base, cwd, env, session_dir, timeout_s):
+        nonlocal elapsed
+        if session_dir is None:
+            session_dir = Path(env["VIRGO_EVAL_ARTIFACTS"]) / "sessions/ws/test"
+            session_dir.mkdir(parents=True)
+            (session_dir / "session.jsonl").write_text(
+                '{"type":"session"}\n{"type":"compaction","mode":"prune","reason":"overflow"}\n'
+            )
+        duration = {"prefix": 30, "suffix": 5, "/compact": 2}[step.prompt]
+        elapsed += duration
+        return StepExecution(index, step.prompt, base, 0, False, duration, "", "", [], None)
+
+    monkeypatch.setattr(runner, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(runner, "_run_step", run_step)
+    task = TASKS_BY_ID["compact-03-manual-compact-focus-and-resume"]
+    task = replace(
+        task,
+        steps=(StepSpec("prefix"), StepSpec("suffix")),
+        grade=checks.outcome,
+        fork=replace(task.fork, fork_inject_steps=(StepSpec("/compact"),), compaction_checks=None),
+    )
+    summary = runner.run_tasks(
+        [task],
+        virgo_base_cmd=[sys.executable],
+        source_virgo_home=tmp_path / "empty",
+        out_dir=tmp_path / "run",
+        store_dir=tmp_path / "store",
+        workers=1,
+    )
+    (row,) = summary["tasks"]
+    assert row["status"] == "PASS"
+    assert row["control"]["status"] == "FAIL"
+    assert [c["name"] for c in row["control"]["failed_checks"]] == ["control_uncompacted"]
+    assert row["prefix_duration_s"] == 30
+    assert row["control"]["duration_s"] == 5
+    assert row["duration_s"] == 7
 
 
 def test_checkpoint_snapshot_excludes_secrets_and_relocates_paths(tmp_path):
@@ -462,6 +622,7 @@ def test_offline_fork_and_compact_and_checkpoint_replay(tmp_path, monkeypatch):
     assert replay["causal"]["retained_passed"] == 0
     assert replay["causal"]["retention_rate"] == 0.0
     assert replay["causal"]["degradations"] == [task.id]
+    assert replay["tasks"][0]["prefix_duration_s"] == row["prefix_duration_s"]
     report_text = (tmp_path / "run-degraded" / "report.md").read_text(encoding="utf-8")
     assert "DEGRADED" in report_text
     assert "agenteval diff" in report_text

@@ -557,7 +557,8 @@ CONTROLLED_TASKS: tuple[CompactionTaskSpec, ...] = (
         fork=ForkSpec(
             fork_after_step=1,
             compaction_settings={
-                "triggerTokens": 15_000,
+                # Single 28KB shard (~13.5k tok) + base (~4k) fits under 26k; 2+ shards (~31k-44k) trigger compaction.
+                "triggerTokens": 26_000,
                 "pruneRatio": 0.0,
                 "keepRecentTokens": 1_500,
             },

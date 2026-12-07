@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tracemalloc
@@ -21,12 +22,13 @@ from agenteval.protocol import (
     format_span_uri,
     format_trajectory_uri,
     format_turn_uri,
+    normalize_group_name,
     parse_eval_uri,
     parse_utp_record,
 )
 from agenteval.protocol.redaction import MASK, RedactionConfig, Redactor
 from agenteval.protocol.validation import StreamDiagnostic, iter_utp_jsonl
-from agenteval.storage import AgentEvalStore
+from agenteval.storage import AgentEvalStore, GroupExistsError
 
 TRAJ = "traj_1.2-a"
 
@@ -584,3 +586,132 @@ def test_wal_reader_opens_during_write_and_sees_only_committed_rollups(tmp_path,
             assert reader.get_trajectory(TRAJ)["total_input_tokens"] == 5
     finally:
         store.db.rollback()
+
+
+def test_group_name_normalization_v2_to_v3_migration_and_group_lifecycle(tmp_path):
+    assert normalize_group_name(None) is None
+    assert normalize_group_name("   ") is None
+    assert normalize_group_name("  virgo-50/baseline-v1  ") == "virgo-50/baseline-v1"
+    with pytest.raises(ValueError):
+        normalize_group_name("bad\nname")
+    with pytest.raises(ValueError):
+        normalize_group_name("x" * 129)
+
+    # Build a genuine v2 ledger (same tables as v3, minus trajectories.group_name & index, schema_version='2')
+    # and verify atomic lossless v2 -> v3 upgrade on reopen.
+    v2_dir = tmp_path / "v2_ledger"
+    with AgentEvalStore(v2_dir):
+        pass
+    db_path = v2_dir / "agenteval.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        PRAGMA foreign_keys = OFF;
+        DROP INDEX IF EXISTS trajectories_group;
+        DROP TABLE trajectories;
+        CREATE TABLE trajectories(
+            trajectory_id TEXT PRIMARY KEY, title TEXT, task_id TEXT, task_digest TEXT,
+            source_format TEXT, sut_name TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            started_at TEXT, ended_at TEXT, duration_ms REAL, outcome TEXT NOT NULL DEFAULT 'UNSCORED',
+            partial INTEGER NOT NULL DEFAULT 1, has_trajectory_end INTEGER NOT NULL DEFAULT 0,
+            end_partial INTEGER NOT NULL DEFAULT 0, input_payload_json TEXT, final_output_json TEXT,
+            error_summary TEXT, metadata_json TEXT NOT NULL DEFAULT '{}',
+            span_count INTEGER NOT NULL DEFAULT 0, turn_count INTEGER NOT NULL DEFAULT 0,
+            llm_call_count INTEGER NOT NULL DEFAULT 0, tool_call_count INTEGER NOT NULL DEFAULT 0,
+            tool_error_count INTEGER NOT NULL DEFAULT 0, llm_error_count INTEGER NOT NULL DEFAULT 0,
+            total_input_tokens INTEGER, total_cached_input_tokens INTEGER, total_output_tokens INTEGER,
+            total_reasoning_tokens INTEGER, total_cost_usd REAL, max_turn_input_tokens INTEGER,
+            has_missing_tokens INTEGER NOT NULL DEFAULT 0, has_missing_duration INTEGER NOT NULL DEFAULT 1
+        );
+        INSERT INTO trajectories(trajectory_id, title, outcome, partial)
+        VALUES ('legacy-session', 'Personal session', 'UNSCORED', 0);
+        UPDATE schema_meta SET value='2' WHERE key='schema_version';
+        PRAGMA foreign_keys = ON;
+        """
+    )
+    conn.close()
+
+    with AgentEvalStore(v2_dir) as store:
+        assert (
+            store.db.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[
+                0
+            ]
+            == "3"
+        )
+        assert (
+            store.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='trajectories_group'"
+            ).fetchone()
+            is not None
+        )
+        legacy = store.get_trajectory("legacy-session")
+        assert legacy is not None and legacy["title"] == "Personal session"
+        assert legacy["group_name"] is None
+
+        # Ingest parent + linked child subagent with explicit group_name, plus an ungrouped trajectory.
+        grouped_file = tmp_path / "grouped.jsonl"
+        write_trace(
+            grouped_file,
+            record("trajectory_start", trajectory_id="parent-1", title="Parent"),
+            span(trajectory_id="parent-1", span_id="s1", payload={"model": "m1"}),
+            record("trajectory_end", trajectory_id="parent-1", outcome="PASS"),
+            record(
+                "trajectory_start",
+                trajectory_id="parent-1--sub",
+                title="Child",
+                metadata={"parent_trajectory_id": "parent-1"},
+            ),
+            span(trajectory_id="parent-1--sub", span_id="s1", payload={"model": "m1"}),
+            record("trajectory_end", trajectory_id="parent-1--sub", outcome="UNSCORED"),
+        )
+        store.ingest_path(grouped_file, group_name="virgo-50/run-1")
+
+        assert store.get_trajectory("parent-1")["group_name"] == "virgo-50/run-1"
+        assert store.get_trajectory("parent-1--sub")["group_name"] == "virgo-50/run-1"
+
+        # Default list_groups excludes subagents from total while tracking subagent_count.
+        summary = store.list_groups(include_subagents=False)
+        assert summary["total_all"] == 2
+        assert summary["ungrouped"]["total"] == 1
+        assert summary["groups"][0]["group_name"] == "virgo-50/run-1"
+        assert summary["groups"][0]["total"] == 1
+        assert summary["groups"][0]["passed"] == 1
+        assert summary["groups"][0]["subagent_count"] == 1
+        assert store.list_groups(include_subagents=True)["groups"][0]["total"] == 2
+
+        # Listing filters by group, ungrouped, and subagents.
+        assert [t["trajectory_id"] for t in store.list_trajectories(ungrouped_only=True)] == [
+            "legacy-session"
+        ]
+        assert [
+            t["trajectory_id"]
+            for t in store.list_trajectories(group_name="virgo-50/run-1", include_subagents=False)
+        ] == ["parent-1"]
+        assert {
+            t["trajectory_id"]
+            for t in store.list_trajectories(group_name="virgo-50/run-1", include_subagents=True)
+        } == {"parent-1", "parent-1--sub"}
+
+        # Moving parent cascades to linked subagent automatically.
+        moved = store.set_trajectories_group(["parent-1"], "virgo-50/run-2")
+        assert set(moved) == {"parent-1", "parent-1--sub"}
+        assert store.get_trajectory("parent-1--sub")["group_name"] == "virgo-50/run-2"
+
+        # Rename succeeds and rejects collisions or missing groups.
+        store.set_trajectories_group(["legacy-session"], "existing/other")
+        with pytest.raises(GroupExistsError):
+            store.rename_group("virgo-50/run-2", "existing/other")
+        with pytest.raises(KeyError):
+            store.rename_group("virgo-50/missing", "virgo-50/new")
+        assert store.rename_group("virgo-50/run-2", "virgo-50/final") == 2
+        assert store.get_trajectory("parent-1")["group_name"] == "virgo-50/final"
+        assert store.get_trajectory("parent-1--sub")["group_name"] == "virgo-50/final"
+
+        # Deleting group removes both parent and child + spans + FTS, leaving other trajectories intact.
+        store.set_trajectories_group(["legacy-session"], None)
+        deleted = store.delete_group("virgo-50/final")
+        assert set(deleted) == {"parent-1", "parent-1--sub"}
+        assert store.get_trajectory("parent-1") is None
+        assert store.get_trajectory("parent-1--sub") is None
+        assert store.get_trajectory("legacy-session") is not None
+        assert store.db.execute("SELECT count(*) FROM spans_fts").fetchone()[0] == 0

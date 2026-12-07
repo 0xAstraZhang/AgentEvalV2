@@ -23,6 +23,7 @@ from agenteval.protocol import (
     compute_error_signature,
     compute_task_digest,
     format_span_uri,
+    normalize_group_name,
     parse_eval_uri,
 )
 from agenteval.protocol.redaction import Redactor
@@ -180,6 +181,10 @@ UPDATE trajectories SET
     SELECT 1 FROM ingest_diagnostics WHERE trajectory_id=:tid)
 WHERE trajectory_id=:tid
 """
+
+
+class GroupExistsError(ValueError):
+    """Raised when renaming a group onto an existing target group name."""
 
 
 class AgentEvalStore:
@@ -467,27 +472,25 @@ class AgentEvalStore:
     def _ingest_record(self, item, tid: str | None, redactor: Redactor):
         clean = redactor.redact_value
         if isinstance(item, TrajectoryStartRecord):
-            self._upsert(
-                "trajectories",
-                ("trajectory_id",),
-                {
-                    "trajectory_id": tid,
-                    "title": clean(item.title),
-                    "task_id": clean(item.task_id),
-                    "task_digest": clean(item.task_digest)
-                    or (
-                        compute_task_digest(item.task_id, item.input_payload)
-                        if item.task_id is not None
-                        else None
-                    ),
-                    "source_format": clean(item.source_format),
-                    "sut_name": clean(item.sut_name),
-                    "started_at": clean(item.started_at),
-                    "input_payload_json": canonical_json(clean(item.input_payload)),
-                    "metadata_json": canonical_json(clean(item.metadata)),
-                },
-                merge_metadata=True,
-            )
+            values = {
+                "trajectory_id": tid,
+                "title": clean(item.title),
+                "task_id": clean(item.task_id),
+                "task_digest": clean(item.task_digest)
+                or (
+                    compute_task_digest(item.task_id, item.input_payload)
+                    if item.task_id is not None
+                    else None
+                ),
+                "source_format": clean(item.source_format),
+                "sut_name": clean(item.sut_name),
+                "started_at": clean(item.started_at),
+                "input_payload_json": canonical_json(clean(item.input_payload)),
+                "metadata_json": canonical_json(clean(item.metadata)),
+            }
+            if item.group_name is not None:
+                values["group_name"] = normalize_group_name(clean(item.group_name))
+            self._upsert("trajectories", ("trajectory_id",), values, merge_metadata=True)
         elif isinstance(item, TrajectoryEndRecord):
             self._upsert(
                 "trajectories",
@@ -566,11 +569,13 @@ class AgentEvalStore:
         *,
         redactor: Redactor | None = None,
         max_record_bytes: int = DEFAULT_MAX_RECORD_BYTES,
+        group_name: str | None = None,
     ) -> IngestReport:
         return self.ingest_path_detailed(
             path,
             redactor=redactor,
             max_record_bytes=max_record_bytes,
+            group_name=group_name,
         ).report
 
     def ingest_path_detailed(
@@ -582,10 +587,12 @@ class AgentEvalStore:
         source_root: Path | None = None,
         source_prefix: str | None = None,
         diagnostic_sample_limit: int = 25,
+        group_name: str | None = None,
     ) -> IngestResult:
         path = Path(path).resolve()
         resolved_root = Path(source_root).resolve() if source_root is not None else None
         redactor = redactor or Redactor()
+        normalized_group = normalize_group_name(group_name)
         if max_record_bytes < 1:
             raise ValueError("max_record_bytes must be positive")
         if path.is_dir():
@@ -696,6 +703,11 @@ class AgentEvalStore:
                         )
                     report.diagnostics += 1
             for tid in touched:
+                if normalized_group is not None:
+                    self.db.execute(
+                        "UPDATE trajectories SET group_name=? WHERE trajectory_id=?",
+                        (normalized_group, tid),
+                    )
                 params = {"tid": tid}
                 self.db.execute(_ROLLUP, params)
                 report.partial_trajectories += self.db.execute(
@@ -728,7 +740,8 @@ class AgentEvalStore:
             for table in ("spans", "grades", "ingest_diagnostics"):
                 self.db.execute(f"DELETE FROM {table} WHERE trajectory_id=?", (tid,))
             self.db.execute(
-                "UPDATE trajectories SET metadata_json='{}' WHERE trajectory_id=?", (tid,)
+                "UPDATE trajectories SET metadata_json='{}', group_name=NULL WHERE trajectory_id=?",
+                (tid,),
             )
             self._ingest_record(start, tid, redactor)
             for record in (*records, end):
@@ -743,55 +756,236 @@ class AgentEvalStore:
     def delete_trajectory(self, trajectory_id: str) -> bool:
         return bool(self.delete_trajectories([trajectory_id]))
 
-    def delete_trajectories(self, trajectory_ids: Sequence[str]) -> list[str]:
+    def _delete_trajectories_unlocked(self, trajectory_ids: Sequence[str]) -> list[str]:
         unique_ids = list(dict.fromkeys(tid for tid in trajectory_ids if tid))
         if not unique_ids:
             return []
         placeholders = ",".join("?" for _ in unique_ids)
+        existing = [
+            r[0]
+            for r in self.db.execute(
+                f"SELECT trajectory_id FROM trajectories WHERE trajectory_id IN ({placeholders})",
+                unique_ids,
+            )
+        ]
+        if not existing:
+            return []
+        existing_ph = ",".join("?" for _ in existing)
+        self.db.execute(
+            f"DELETE FROM spans_fts WHERE rowid IN "
+            f"(SELECT rowid FROM spans WHERE trajectory_id IN ({existing_ph}))",
+            existing,
+        )
+        self.db.execute(
+            f"DELETE FROM ingest_diagnostics WHERE trajectory_id IN ({existing_ph})",
+            existing,
+        )
+        self.db.execute(
+            f"DELETE FROM trajectories WHERE trajectory_id IN ({existing_ph})",
+            existing,
+        )
+        return existing
+
+    def delete_trajectories(self, trajectory_ids: Sequence[str]) -> list[str]:
+        unique_ids = list(dict.fromkeys(tid for tid in trajectory_ids if tid))
+        if not unique_ids:
+            return []
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            existing = [
-                r[0]
-                for r in self.db.execute(
-                    f"SELECT trajectory_id FROM trajectories WHERE trajectory_id IN ({placeholders})",
-                    unique_ids,
-                )
-            ]
-            if not existing:
-                return []
-            existing_ph = ",".join("?" for _ in existing)
-            self.db.execute(
-                f"DELETE FROM spans_fts WHERE rowid IN "
-                f"(SELECT rowid FROM spans WHERE trajectory_id IN ({existing_ph}))",
-                existing,
-            )
-            self.db.execute(
-                f"DELETE FROM ingest_diagnostics WHERE trajectory_id IN ({existing_ph})",
-                existing,
-            )
-            self.db.execute(
-                f"DELETE FROM trajectories WHERE trajectory_id IN ({existing_ph})",
-                existing,
-            )
-        return existing
+            return self._delete_trajectories_unlocked(unique_ids)
 
     def list_trajectories(
         self,
         *,
         outcome: str | None = None,
         partial: bool | None = None,
+        group_name: str | None = None,
+        ungrouped_only: bool = False,
+        include_subagents: bool = True,
         limit: int = -1,
         offset: int = 0,
     ) -> list[dict]:
-        filters = {
-            k: v for k, v in (("outcome", outcome), ("partial", partial)) if v is not None
-        }
-        where = " WHERE " + " AND ".join(f"{k}=?" for k in filters) if filters else ""
+        clauses: list[str] = []
+        args: list[Any] = []
+        if outcome is not None:
+            clauses.append("outcome=?")
+            args.append(outcome)
+        if partial is not None:
+            clauses.append("partial=?")
+            args.append(partial)
+        if ungrouped_only:
+            clauses.append("group_name IS NULL")
+        elif group_name is not None:
+            clauses.append("group_name=?")
+            args.append(normalize_group_name(group_name))
+        if not include_subagents:
+            clauses.append("json_extract(metadata_json, '$.parent_trajectory_id') IS NULL")
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
         return self._rows(
             f"SELECT * FROM trajectories{where} "
             "ORDER BY COALESCE(started_at, created_at) DESC, trajectory_id DESC LIMIT ? OFFSET ?",
-            (*filters.values(), limit, offset),
+            (*args, limit, offset),
         )
+
+    def _expand_with_children(self, trajectory_ids: Sequence[str]) -> list[str]:
+        unique_ids = list(dict.fromkeys(tid for tid in trajectory_ids if tid))
+        if not unique_ids:
+            return []
+        placeholders = ",".join("?" for _ in unique_ids)
+        existing = [
+            r[0]
+            for r in self.db.execute(
+                f"SELECT trajectory_id FROM trajectories WHERE trajectory_id IN ({placeholders})",
+                unique_ids,
+            )
+        ]
+        if not existing:
+            return []
+        existing_ph = ",".join("?" for _ in existing)
+        children = [
+            r[0]
+            for r in self.db.execute(
+                f"SELECT trajectory_id FROM trajectories "
+                f"WHERE json_extract(metadata_json, '$.parent_trajectory_id') IN ({existing_ph})",
+                existing,
+            )
+        ]
+        return list(dict.fromkeys([*existing, *children]))
+
+    def set_trajectories_group(
+        self,
+        trajectory_ids: Sequence[str],
+        group_name: str | None,
+        *,
+        include_children: bool = True,
+    ) -> list[str]:
+        normalized = normalize_group_name(group_name)
+        unique_ids = list(dict.fromkeys(tid for tid in trajectory_ids if tid))
+        if not unique_ids:
+            return []
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if include_children:
+                targets = self._expand_with_children(unique_ids)
+            else:
+                placeholders = ",".join("?" for _ in unique_ids)
+                targets = [
+                    r[0]
+                    for r in self.db.execute(
+                        f"SELECT trajectory_id FROM trajectories WHERE trajectory_id IN ({placeholders})",
+                        unique_ids,
+                    )
+                ]
+            if not targets:
+                return []
+            target_ph = ",".join("?" for _ in targets)
+            self.db.execute(
+                f"UPDATE trajectories SET group_name=? WHERE trajectory_id IN ({target_ph})",
+                (normalized, *targets),
+            )
+        return targets
+
+    def rename_group(self, old_name: str, new_name: str) -> int:
+        old = normalize_group_name(old_name)
+        new = normalize_group_name(new_name)
+        if old is None or new is None:
+            raise ValueError("Group names must be non-empty")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            existing = self.db.execute(
+                "SELECT COUNT(*) FROM trajectories WHERE group_name=?", (old,)
+            ).fetchone()[0]
+            if existing == 0:
+                raise KeyError(old)
+            if old == new:
+                return int(existing)
+            collision = self.db.execute(
+                "SELECT 1 FROM trajectories WHERE group_name=? LIMIT 1", (new,)
+            ).fetchone()
+            if collision is not None:
+                raise GroupExistsError(f"Group already exists: {new}")
+            self.db.execute(
+                "UPDATE trajectories SET group_name=? WHERE group_name=?", (new, old)
+            )
+        return int(existing)
+
+    def delete_group(self, group_name: str) -> list[str]:
+        target = normalize_group_name(group_name)
+        if target is None:
+            raise ValueError("Group name must be non-empty")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            ids = [
+                r[0]
+                for r in self.db.execute(
+                    "SELECT trajectory_id FROM trajectories WHERE group_name=?", (target,)
+                )
+            ]
+            if not ids:
+                raise KeyError(target)
+            expanded = self._expand_with_children(ids)
+            return self._delete_trajectories_unlocked(expanded)
+
+    def list_groups(self, *, include_subagents: bool = False) -> dict[str, Any]:
+        rows = self.db.execute(
+            """SELECT
+                group_name,
+                outcome,
+                COALESCE(started_at, created_at) AS ts,
+                json_extract(metadata_json, '$.parent_trajectory_id') AS parent_id
+            FROM trajectories"""
+        ).fetchall()
+
+        def empty_bucket(name: str | None) -> dict[str, Any]:
+            return {
+                "group_name": name,
+                "total": 0,
+                "passed": 0,
+                "failed": 0,
+                "timeout": 0,
+                "error": 0,
+                "unscored": 0,
+                "subagent_count": 0,
+                "latest_started_at": None,
+            }
+
+        groups: dict[str, dict[str, Any]] = {}
+        ungrouped = empty_bucket(None)
+        outcome_keys = {
+            "PASS": "passed",
+            "FAIL": "failed",
+            "TIMEOUT": "timeout",
+            "ERROR": "error",
+            "UNSCORED": "unscored",
+        }
+        for group_name, outcome, ts, parent_id in rows:
+            is_child = parent_id is not None
+            bucket = ungrouped if group_name is None else groups.setdefault(
+                group_name, empty_bucket(group_name)
+            )
+            if is_child:
+                bucket["subagent_count"] += 1
+                if not include_subagents:
+                    continue
+            bucket["total"] += 1
+            if outcome in outcome_keys:
+                bucket[outcome_keys[outcome]] += 1
+            if ts is not None and (
+                bucket["latest_started_at"] is None or ts > bucket["latest_started_at"]
+            ):
+                bucket["latest_started_at"] = ts
+
+        ordered = sorted(
+            groups.values(),
+            key=lambda g: (g["latest_started_at"] or "", g["group_name"] or ""),
+            reverse=True,
+        )
+        total_all = ungrouped["total"] + sum(g["total"] for g in ordered)
+        return {
+            "groups": ordered,
+            "ungrouped": ungrouped,
+            "total_all": total_all,
+        }
 
     def get_trajectory(self, trajectory_id: str) -> dict | None:
         return self._one("SELECT * FROM trajectories WHERE trajectory_id=?", (trajectory_id,))

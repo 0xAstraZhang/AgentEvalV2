@@ -22,6 +22,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Any
 
+from agenteval._config import default_store_dir, resolve_store_dir
 from agenteval.importers.virgo import convert_virgo_session_bundle
 from agenteval.protocol import (
     GradeRecord,
@@ -31,6 +32,7 @@ from agenteval.protocol import (
     TrajectoryEndRecord,
     TrajectoryStartRecord,
     UtpRecord,
+    normalize_group_name,
 )
 from agenteval.protocol.redaction import RedactionConfig, Redactor
 from agenteval.storage import AgentEvalStore
@@ -49,7 +51,7 @@ from .schema import (
 from .tasks import ALL_TASKS, validate_registry
 
 BENCHMARK_DIR = Path(__file__).resolve().parent
-DEFAULT_STORE_DIR = BENCHMARK_DIR / ".store"
+DEFAULT_STORE_DIR = default_store_dir()
 DEFAULT_RUNS_DIR = BENCHMARK_DIR / "runs"
 _VIRGO_REPO = BENCHMARK_DIR.parents[2] / "Virgo"
 _VIRGO_PYTHON = _VIRGO_REPO / ".venv" / "bin" / "python"
@@ -338,6 +340,7 @@ def _context(
 class _RunOptions:
     command: tuple[str, ...]
     run_tag: str
+    group_name: str | None
     store_dir: Path
     source_home: Path
     model: str | None
@@ -543,6 +546,7 @@ def run_task(task: TaskSpec, options: _RunOptions) -> dict[str, Any]:
         metadata = {"suite": "virgo-50", "run_tag": options.run_tag, "category": task.category}
         start.task_id = task.id
         start.title = f"[{task.category}] {task.title}"
+        start.group_name = options.group_name
         start.metadata.update(
             metadata,
             difficulty=task.difficulty,
@@ -567,6 +571,7 @@ def run_task(task: TaskSpec, options: _RunOptions) -> dict[str, Any]:
 
         # The SQLite connection belongs to this worker; model execution stays outside the lock.
         for _, records in children:
+            records[0].group_name = options.group_name
             records[0].metadata.update(metadata, parent_task_id=task.id)
         with _STORE_LOCK, AgentEvalStore(options.store_dir) as store:
             _save_bundle(store, main, children, redactor, grade)
@@ -610,8 +615,11 @@ def run_task(task: TaskSpec, options: _RunOptions) -> dict[str, Any]:
                     "agenteval",
                     "inspect",
                     f"eval://{tid}",
-                    "--store-dir",
-                    str(options.store_dir),
+                    *(
+                        []
+                        if options.store_dir == default_store_dir()
+                        else ["--store-dir", str(options.store_dir)]
+                    ),
                 ]
             ),
         }
@@ -633,10 +641,13 @@ def _report(summary: dict) -> str:
     def cell(value: str) -> str:
         return value.replace("|", r"\|").replace("\n", "<br>")
 
+    header_meta = f"Passed {summary['passed']}/{summary['total']} ({summary['pass_rate']:.1%})."
+    if summary.get("group_name"):
+        header_meta += f" Group: `{summary['group_name']}`."
     lines = [
         f"# Virgo-50 · {summary['run_tag']}",
         "",
-        f"Passed {summary['passed']}/{summary['total']} ({summary['pass_rate']:.1%}).",
+        header_meta,
         "",
         "| Category | Passed | Total | Pass rate |",
         "| --- | ---: | ---: | ---: |",
@@ -676,7 +687,9 @@ def run_tasks(
     *,
     virgo_base_cmd: Sequence[str] | None = None,
     run_tag: str | None = None,
-    store_dir: Path = DEFAULT_STORE_DIR,
+    group_name: str | None = None,
+    no_group: bool = False,
+    store_dir: Path | None = None,
     out_dir: Path | None = None,
     source_virgo_home: Path | None = None,
     model: str | None = None,
@@ -688,9 +701,14 @@ def run_tasks(
     """Run a selected task sequence in order in the report; CLI execution may run concurrently."""
     validate_registry(tasks, strict_quotas=False)
     tag = _check_tag(_default_tag() if run_tag is None else run_tag)
+    resolved_group = (
+        None
+        if no_group
+        else normalize_group_name(group_name if group_name is not None else f"virgo-50/{tag}")
+    )
     if workers < 1 or not math.isfinite(timeout_scale) or timeout_scale <= 0:
         raise ValueError("workers and timeout_scale must be positive and finite")
-    store_dir = Path(store_dir).expanduser().resolve()
+    resolved_store = resolve_store_dir(store_dir)
     output = Path(out_dir) if out_dir is not None else DEFAULT_RUNS_DIR / tag
     output.mkdir(parents=True, exist_ok=True)
     rows = []
@@ -702,7 +720,8 @@ def run_tasks(
         options = _RunOptions(
             command,
             tag,
-            store_dir,
+            resolved_group,
+            resolved_store,
             (source_virgo_home or _source_home()).expanduser(),
             model,
             effort,
@@ -733,15 +752,19 @@ def run_tasks(
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 rows = list(pool.map(run_with_progress, tasks))
     categories = dict.fromkeys(row["category"] for row in rows)
+    ui_argv = ["uv", "run", "agenteval", "ui"]
+    if resolved_store != default_store_dir():
+        ui_argv.extend(["--store-dir", str(resolved_store)])
     summary = {
         "run_tag": tag,
-        "store_dir": str(store_dir),
+        "group_name": resolved_group,
+        "store_dir": str(resolved_store),
         **_stats(rows),
         "by_category": {
             cat: _stats([r for r in rows if r["category"] == cat]) for cat in categories
         },
         "tasks": rows,
-        "ui_command": shlex.join(["uv", "run", "agenteval", "ui", "--store-dir", str(store_dir)]),
+        "ui_command": shlex.join(ui_argv),
     }
     (output / "summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
@@ -775,6 +798,8 @@ def run_suite(args: argparse.Namespace) -> int:
         tasks,
         virgo_base_cmd=_virgo_command(args.virgo_python, args.virgo_cmd) if tasks else None,
         run_tag=args.run_tag,
+        group_name=args.group,
+        no_group=args.no_group,
         out_dir=out_dir,
         store_dir=args.store_dir,
         model=args.model,
@@ -791,7 +816,22 @@ def run_suite(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-tag", default=_default_tag())
-    parser.add_argument("--store-dir", type=Path, default=DEFAULT_STORE_DIR)
+    group_opt = parser.add_mutually_exclusive_group()
+    group_opt.add_argument(
+        "--group",
+        help="Group name assigned to trajectories (defaults to virgo-50/<run-tag>)",
+    )
+    group_opt.add_argument(
+        "--no-group",
+        action="store_true",
+        help="Leave imported trajectories ungrouped",
+    )
+    parser.add_argument(
+        "--store-dir",
+        type=Path,
+        default=None,
+        help="AgentEval ledger directory (defaults to ~/.agenteval or $AGENTEVAL_STORE_DIR)",
+    )
     parser.add_argument("--out-dir", type=Path)
     cmd = parser.add_mutually_exclusive_group()
     cmd.add_argument("--virgo-python", type=Path)

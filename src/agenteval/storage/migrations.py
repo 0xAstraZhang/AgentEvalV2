@@ -1,10 +1,12 @@
-"""Single-layer trajectory ledger schema (v2), installed atomically on first use."""
+"""Single-layer trajectory ledger schema (v3), installed and upgraded atomically."""
 
 import sqlite3
 
+CURRENT_SCHEMA_VERSION = "3"
+
 _SCHEMA = """
 CREATE TABLE schema_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-INSERT INTO schema_meta VALUES ('schema_version', '2');
+INSERT INTO schema_meta VALUES ('schema_version', '3');
 CREATE TABLE blobs(
     sha256 TEXT PRIMARY KEY, content_type TEXT NOT NULL, byte_size INTEGER NOT NULL,
     compressed_size INTEGER NOT NULL, preview_text TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP
@@ -12,7 +14,7 @@ CREATE TABLE blobs(
 -- Source addresses may change when an explicit wire blob is redacted.
 CREATE TABLE blob_aliases(source_sha TEXT PRIMARY KEY, sha256 TEXT NOT NULL REFERENCES blobs);
 CREATE TABLE trajectories(
-    trajectory_id TEXT PRIMARY KEY, title TEXT, task_id TEXT, task_digest TEXT,
+    trajectory_id TEXT PRIMARY KEY, title TEXT, group_name TEXT, task_id TEXT, task_digest TEXT,
     source_format TEXT, sut_name TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
     started_at TEXT, ended_at TEXT, duration_ms REAL, outcome TEXT NOT NULL DEFAULT 'UNSCORED',
     partial INTEGER NOT NULL DEFAULT 1, has_trajectory_end INTEGER NOT NULL DEFAULT 0,
@@ -74,6 +76,7 @@ CREATE TABLE ingest_diagnostics(
     code TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX trajectories_outcome ON trajectories(outcome, partial);
+CREATE INDEX trajectories_group ON trajectories(group_name);
 CREATE INDEX trajectories_started ON trajectories(started_at, created_at);
 CREATE INDEX spans_turn ON spans(trajectory_id, turn_idx, seq_idx);
 CREATE INDEX spans_sequence ON spans(trajectory_id, seq_idx);
@@ -87,24 +90,44 @@ CREATE INDEX diagnostics_source ON ingest_diagnostics(source_key);
 """
 
 
-def _schema_ready(db: sqlite3.Connection) -> bool:
+def _schema_version(db: sqlite3.Connection) -> str | None:
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='schema_meta'").fetchone():
-        return False
+        return None
     row = db.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()
-    if row is None or row[0] != "2":
-        raise ValueError(
-            "Unsupported AgentEval store schema (expected v2 single-layer trajectory store)"
-        )
-    return True
+    if row is None:
+        raise ValueError("Corrupt AgentEval store: missing schema_version metadata")
+    return str(row[0])
+
+
+def _upgrade_v2_to_v3(db: sqlite3.Connection) -> None:
+    columns = {row[1] for row in db.execute("PRAGMA table_info(trajectories)")}
+    if "group_name" not in columns:
+        db.execute("ALTER TABLE trajectories ADD COLUMN group_name TEXT")
+    db.execute("CREATE INDEX IF NOT EXISTS trajectories_group ON trajectories(group_name)")
+    db.execute("UPDATE schema_meta SET value='3' WHERE key='schema_version'")
 
 
 def migrate(db: sqlite3.Connection) -> None:
-    if _schema_ready(db):
+    version = _schema_version(db)
+    if version == CURRENT_SCHEMA_VERSION:
         return
-    # Another connection may finish initialization while this writer is waiting.
+    if version is not None and version != "2":
+        raise ValueError(
+            "Unsupported AgentEval store schema (expected v2 or v3 single-layer trajectory store)"
+        )
+    # Another connection may finish initialization or upgrade while this writer is waiting.
     with db:
         db.execute("BEGIN IMMEDIATE")
-        if not _schema_ready(db):
+        version = _schema_version(db)
+        if version == CURRENT_SCHEMA_VERSION:
+            return
+        if version is None:
             for statement in _SCHEMA.split(";"):
                 if statement.strip():
                     db.execute(statement)
+        elif version == "2":
+            _upgrade_v2_to_v3(db)
+        else:
+            raise ValueError(
+                "Unsupported AgentEval store schema (expected v2 or v3 single-layer trajectory store)"
+            )

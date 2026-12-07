@@ -72,6 +72,7 @@ def ingest_source(
     source_prefix: str | None = None,
     source_label: str | None = None,
     skipped_files: int = 0,
+    group_name: str | None = None,
 ) -> IngestSummary:
     """Ingest a UTP v2 JSONL or Virgo session file/directory into `store`."""
     if not path.exists():
@@ -88,6 +89,7 @@ def ingest_source(
                 max_record_bytes=max_record_bytes,
                 source_root=tmp_path,
                 source_prefix="virgo",
+                group_name=group_name,
             )
         detected: Literal["utp", "virgo"] = "virgo"
     else:
@@ -97,6 +99,7 @@ def ingest_source(
             max_record_bytes=max_record_bytes,
             source_root=source_root,
             source_prefix=source_prefix,
+            group_name=group_name,
         )
         detected = "utp"
     return IngestSummary(

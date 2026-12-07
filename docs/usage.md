@@ -1,6 +1,6 @@
 # AgentEval 使用指南
 
-AgentEval 以**单条轨迹（Trajectory）**作为唯一单位，无 Run 或其他打包层级。默认账本固定在 `~/.agenteval`（不受终端当前目录影响，可用 `--store-dir` 或 `AGENTEVAL_STORE_DIR` 覆盖）。
+AgentEval 以**单条轨迹（Trajectory）**为核心寻址单位，并支持可选的**轻量分组（Group）**属性用于归类评测批次（如 `virgo-50/baseline-v1`）。普通导入默认保持未分组，不会把同一工作目录下的 Virgo 会话自动合并为一组；组仅用于列表筛选、批量管理与对比页快捷定位，不限制跨组任意对比。默认账本固定在 `~/.agenteval`（不受终端当前目录影响，可用 `--store-dir` 或 `AGENTEVAL_STORE_DIR` 覆盖）。
 
 ## 1. 一键启动工作台
 
@@ -14,18 +14,30 @@ agenteval --port 8765 --no-open
 
 Web 工作台包含三大核心视图：
 
-1. **轨迹列表（Trajectories）**：平铺展示全部轨迹（标题/首条输入、ID、状态、轮数/步数、耗时、Token、错误数、标注、时间），支持全文与 ID/标题检索、多维筛选排序、拖放/本地路径导入、单个或批量删除，以及勾选任意 2 条轨迹一键进入对比。
+1. **轨迹列表（Trajectories）**：顶部提供分组切换条（全部分组 / 未分组 / 各分组计数与 PASS 摘要），默认折叠关联子代理轨迹并支持按需展开；支持全文与 ID/标题检索、多维筛选排序、拖放/本地路径导入（可选分组名）、批量归组/重命名/删除整组，以及勾选任意 2 条轨迹一键进入对比。
 2. **单轨迹阅读器（Trajectory Reader）**：支持「轨迹流 / 对话视图」切换、快速跳转（最慢 LLM / 最慢工具 / 死循环 / 上下文突增）、System Prompt / Messages / Tool Use / Network 四维检视、LLM Judge 评分校准、标注管理与 Badcase 导出，并可一键发起对比。
-3. **双栏轨迹对比（Compare）**：任选两条不同轨迹并排对照，顶部展示关键指标与差值，下方左右两栏各自独立滚动展示轨迹流或对话视图，点击任意步骤即可在右侧就地展开详情检视器与标注。
+3. **双栏轨迹对比（Compare）**：左右两侧各自提供独立的「分组筛选 + 轨迹选择器」，既可组内对比也可自由跨组对比，并支持右侧「匹配同题」一键定位；顶部展示关键指标与差值，下方双栏各自独立滚动展示轨迹流或对话视图，点击任意步骤可在右侧就地展开详情检视器与标注。
 
-## 2. 轨迹导入与管理
+## 2. 轨迹导入与分组管理
 
 ```bash
-# 导入 Virgo 会话目录 / 单文件，或 UTP v2 JSONL 文件 / 目录
+# 导入 Virgo 会话目录 / 单文件，或 UTP v2 JSONL 文件 / 目录（默认未分组）
 agenteval ingest /path/to/sessions
 
-# 查看所有轨迹
+# 导入并显式指定分组
+agenteval ingest /path/to/traces --group virgo-50/exp-1
+
+# 查看所有轨迹或按分组筛选
 agenteval ls
+agenteval ls --group virgo-50/baseline-v1
+agenteval ls --ungrouped
+
+# 分组管理（查看分组、批量归组、移出分组、重命名、整组删除）
+agenteval groups
+agenteval group assign virgo-50/exp-1 <traj_id_1> <traj_id_2>
+agenteval group clear <traj_id_1>
+agenteval group rename virgo-50/exp-1 virgo-50/exp-final
+agenteval group rm virgo-50/exp-final
 
 # 删除一条或多条轨迹（级联清理 Span、FTS 索引、评分与标注）
 agenteval rm <trajectory_id> [<trajectory_id_2> ...]

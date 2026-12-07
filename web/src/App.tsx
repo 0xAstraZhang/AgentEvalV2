@@ -49,17 +49,27 @@ export default function App() {
   }
 
   const catalog = useLoad(`catalog:${revision}`, signal =>
-    api.trajectories({ limit: 500, sort_by: 'started_at', sort_dir: 'desc' }, signal),
+    api.trajectories(
+      { limit: 50, include_subagents: true, sort_by: 'started_at', sort_dir: 'desc' },
+      signal,
+    ),
   )
   const health = useLoad('health', api.health)
   const items = catalog.data?.items ?? []
+  const primaryItems = items.filter(item => !item.parent_trajectory_id)
+  const defaultPool = primaryItems.length ? primaryItems : items
+  const existingGroups = (catalog.data?.facets.groups ?? [])
+    .map(g => g.group_name)
+    .filter((name): name is string => Boolean(name))
 
   const trajectoryId = route.get('trajectory')
   const span = route.get('span')
   const compareMode = route.get('view') === 'compare'
-  const leftId = route.get('left') ?? items[0]?.trajectory_id ?? ''
+  const leftId = route.get('left') ?? defaultPool[0]?.trajectory_id ?? ''
   const rightId =
-    route.get('right') ?? items.find(item => item.trajectory_id !== leftId)?.trajectory_id ?? ''
+    route.get('right') ??
+    defaultPool.find(item => item.trajectory_id !== leftId)?.trajectory_id ??
+    ''
 
   const openReader: OpenReader = (tid, s) =>
     navigate({
@@ -85,7 +95,7 @@ export default function App() {
 
   function openCompare(left: string, right?: string) {
     const resolvedRight =
-      right ?? items.find(item => item.trajectory_id !== left)?.trajectory_id ?? null
+      right ?? defaultPool.find(item => item.trajectory_id !== left)?.trajectory_id ?? null
     setImporting(false)
     navigate({
       view: 'compare',
@@ -208,7 +218,7 @@ export default function App() {
             )}
             {compareMode && !trajectoryId && (
               <TrajectoryCompare
-                trajectories={items}
+                revision={revision}
                 leftId={leftId}
                 rightId={rightId}
                 onChange={navigate}
@@ -235,6 +245,7 @@ export default function App() {
 
       {importing && (
         <TraceImportModal
+          existingGroups={existingGroups}
           onClose={() => setImporting(false)}
           onImported={handleMutated}
           onOpenTrajectory={openImportedTrajectory}

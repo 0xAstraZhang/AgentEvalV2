@@ -269,6 +269,8 @@ def test_explorer_health_facets_delete_and_missing_records(client, ledger):
         annotation_tags=["policy"],
         models=["robot"],
         source_formats=["utp"],
+        groups=[],
+        ungrouped_count=7,
     )
     for path in (
         "/api/trajectories/missing/waterfall",
@@ -1414,3 +1416,141 @@ def test_upload_virgo_subagent_with_wire_artifacts(tmp_path, prefix, main_id):
         assert [
             m["content"] for m in child_detail["finish"]["messages"]["items"] if m["role"] == "tool"
         ] == ["child file"]
+
+
+def test_groups_api_filtering_mutations_and_ingest_defaults(client, tmp_path):
+    # Existing trajectories in ledger fixture are ungrouped.
+    initial_groups = fetch(client, "/api/groups")
+    assert initial_groups["groups"] == []
+    assert initial_groups["ungrouped"]["total"] == 7
+    assert initial_groups["total_all"] == 7
+
+    # Ingesting a Virgo session folder without group_name MUST leave trajectories ungrouped.
+    virgo_dir = tmp_path / "virgo_sessions" / "sess-1"
+    virgo_dir.mkdir(parents=True)
+    (virgo_dir / "session.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "session",
+                        "version": 1,
+                        "id": "virgo-sess-1",
+                        "timestamp": "2026-01-01T00:00:00Z",
+                        "cwd": "/work/proj",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "message",
+                        "id": "m1",
+                        "timestamp": "2026-01-01T00:00:01Z",
+                        "message": {"role": "user", "content": "hello"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "message",
+                        "id": "m2",
+                        "timestamp": "2026-01-01T00:00:02Z",
+                        "message": {"role": "assistant", "content": "hi"},
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    r = client.post("/api/ingest/path", json={"path": str(virgo_dir.parent)})
+    assert r.status_code == 200, r.text
+    assert r.json()["trajectory_ids"] == ["sess-1"]
+    wf = fetch(client, "/api/trajectories/sess-1/waterfall")
+    assert wf["trajectory"]["group_name"] is None
+
+    # Upload with explicit group_name assigns both parent and linked subagent child.
+    trace_lines = "\n".join(
+        [
+            json.dumps(
+                {
+                    "schema_version": "utp/2.0",
+                    "record_type": "trajectory_start",
+                    "trajectory_id": "bench-p1",
+                    "task_id": "task-01",
+                    "title": "Bench Task 01",
+                }
+            ),
+            json.dumps(
+                {
+                    "schema_version": "utp/2.0",
+                    "record_type": "trajectory_end",
+                    "trajectory_id": "bench-p1",
+                    "outcome": "PASS",
+                }
+            ),
+            json.dumps(
+                {
+                    "schema_version": "utp/2.0",
+                    "record_type": "trajectory_start",
+                    "trajectory_id": "bench-p1--sub",
+                    "title": "Subagent",
+                    "metadata": {"parent_trajectory_id": "bench-p1"},
+                }
+            ),
+            json.dumps(
+                {
+                    "schema_version": "utp/2.0",
+                    "record_type": "trajectory_end",
+                    "trajectory_id": "bench-p1--sub",
+                    "outcome": "UNSCORED",
+                }
+            ),
+        ]
+    ).encode()
+    up = client.post(
+        "/api/ingest/upload",
+        files=[("files", ("bench.jsonl", trace_lines))],
+        data={"relative_paths": ["bench.jsonl"], "group_name": "virgo-50/exp-1"},
+    )
+    assert up.status_code == 200, up.text
+    assert set(up.json()["trajectory_ids"]) == {"bench-p1", "bench-p1--sub"}
+
+    # Filtering by group and include_subagents.
+    grp_main = fetch(
+        client, "/api/trajectories", group_name="virgo-50/exp-1", include_subagents=False
+    )
+    assert [i["trajectory_id"] for i in grp_main["items"]] == ["bench-p1"]
+    assert grp_main["facets"]["groups"][0]["total"] == 1
+    assert grp_main["facets"]["groups"][0]["subagent_count"] == 1
+    grp_all = fetch(client, "/api/trajectories", group_name="virgo-50/exp-1", include_subagents=True)
+    assert {i["trajectory_id"] for i in grp_all["items"]} == {"bench-p1", "bench-p1--sub"}
+    ungrouped = fetch(client, "/api/trajectories", ungrouped=True, include_subagents=False)
+    assert ungrouped["total"] == 8 and all(i["group_name"] is None for i in ungrouped["items"])
+
+    # Batch assign cascades to children, and rename supports slashes & returns 409 on collision.
+    assign = client.post(
+        "/api/trajectories/group",
+        json={"trajectory_ids": ["c-repair"], "group_name": "virgo-50/other"},
+    )
+    assert assign.status_code == 200 and assign.json()["count"] == 1
+    conflict = client.post(
+        "/api/groups/rename",
+        json={"old_name": "virgo-50/exp-1", "new_name": "virgo-50/other"},
+    )
+    assert conflict.status_code == 409
+    renamed = client.post(
+        "/api/groups/rename",
+        json={"old_name": "virgo-50/exp-1", "new_name": "virgo-50/exp-renamed"},
+    )
+    assert renamed.status_code == 200 and renamed.json()["updated"] == 2
+    assert (
+        fetch(client, "/api/trajectories/bench-p1--sub/waterfall")["trajectory"]["group_name"]
+        == "virgo-50/exp-renamed"
+    )
+
+    # Delete group removes parent + child atomically without disturbing other trajectories.
+    deleted = client.post("/api/groups/delete", json={"group_name": "virgo-50/exp-renamed"})
+    assert deleted.status_code == 200
+    assert set(deleted.json()["deleted"]) == {"bench-p1", "bench-p1--sub"}
+    assert client.get("/api/trajectories/bench-p1/waterfall").status_code == 404
+    assert client.get("/api/trajectories/bench-p1--sub/waterfall").status_code == 404
+    assert client.get("/api/trajectories/sess-1/waterfall").status_code == 200

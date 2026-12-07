@@ -31,8 +31,8 @@ from agenteval.importers import (
     resolve_staged_upload,
     sanitize_upload_path,
 )
-from agenteval.protocol.utp import Outcome, canonical_json, parse_eval_uri
-from agenteval.storage import AgentEvalStore
+from agenteval.protocol.utp import Outcome, canonical_json, normalize_group_name, parse_eval_uri
+from agenteval.storage import AgentEvalStore, GroupExistsError
 
 from ._records import (
     annotation_rows,
@@ -54,6 +54,9 @@ PageSize = Annotated[int, Query(ge=1, le=128_000)]
 class TrajectoryFilters(BaseModel):
     outcome: str | None = None
     partial: bool | None = None
+    group_name: str | None = None
+    ungrouped: bool | None = None
+    include_subagents: bool = True
     rubric_dim: str | None = None
     min_score: FiniteFloat | None = None
     max_score: FiniteFloat | None = None
@@ -86,6 +89,24 @@ class TrajectoryFilters(BaseModel):
 class BatchDeleteBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     trajectory_ids: list[str] = Field(min_length=1)
+
+
+class AssignGroupBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    trajectory_ids: list[str] = Field(min_length=1)
+    group_name: str | None = None
+    include_children: bool = True
+
+
+class RenameGroupBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    old_name: str = Field(min_length=1)
+    new_name: str = Field(min_length=1)
+
+
+class DeleteGroupBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    group_name: str = Field(min_length=1)
 
 
 class EditAnnotation(BaseModel):
@@ -135,6 +156,7 @@ class IngestPathBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     path: str = Field(min_length=1)
     format: IngestFormat = "auto"
+    group_name: str | None = None
     redact_patterns: list[str] = Field(default_factory=list)
     use_default_redaction: bool = True
 
@@ -221,6 +243,10 @@ def create_ui_app(
     def trajectories(filters: Annotated[TrajectoryFilters, Query()]):
         with get_store() as store:
             all_items = trajectory_items(store)
+            if filters.group_name is not None:
+                filters = filters.model_copy(
+                    update={"group_name": normalize_group_name(filters.group_name)}
+                )
             outcomes = (
                 {Outcome(o.strip()).value for o in filters.outcome.split(",")}
                 if filters.outcome is not None
@@ -245,14 +271,67 @@ def create_ui_app(
                 reverse=filters.sort_dir == "desc",
             )
             ordered = observed + [t for t in items if _sort_value(t, key) is None]
+            visible_all = (
+                len(all_items)
+                if filters.include_subagents
+                else sum(1 for t in all_items if t.get("parent_trajectory_id") is None)
+            )
             return dict(
                 total=len(items),
-                total_all=len(all_items),
+                total_all=visible_all,
                 offset=filters.offset,
                 limit=filters.limit,
                 items=ordered[filters.offset : filters.offset + filters.limit],
-                facets=facets(store),
+                facets=facets(store, include_subagents=filters.include_subagents),
             )
+
+    @app.get("/api/groups")
+    def groups_route(include_subagents: bool = False):
+        with get_store() as store:
+            return store.list_groups(include_subagents=include_subagents)
+
+    @app.post("/api/trajectories/group")
+    def assign_group_route(body: AssignGroupBody):
+        try:
+            normalized = normalize_group_name(body.group_name)
+            with AgentEvalStore(resolved_store_dir) as store:
+                updated = store.set_trajectories_group(
+                    body.trajectory_ids,
+                    normalized,
+                    include_children=body.include_children,
+                )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not updated:
+            raise HTTPException(404, f"No matching record: {body.trajectory_ids[0]}")
+        return dict(updated=updated, count=len(updated), group_name=normalized)
+
+    @app.post("/api/groups/rename")
+    def rename_group_route(body: RenameGroupBody):
+        try:
+            old_name = normalize_group_name(body.old_name)
+            new_name = normalize_group_name(body.new_name)
+            with AgentEvalStore(resolved_store_dir) as store:
+                updated = store.rename_group(body.old_name, body.new_name)
+        except KeyError as exc:
+            raise HTTPException(404, f"No matching group: {exc.args[0]}") from exc
+        except GroupExistsError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return dict(old_name=old_name, new_name=new_name, updated=updated)
+
+    @app.post("/api/groups/delete")
+    def delete_group_route(body: DeleteGroupBody):
+        try:
+            target = normalize_group_name(body.group_name)
+            with AgentEvalStore(resolved_store_dir) as store:
+                deleted = store.delete_group(body.group_name)
+        except KeyError as exc:
+            raise HTTPException(404, f"No matching group: {exc.args[0]}") from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return dict(group_name=target, deleted=deleted, count=len(deleted))
 
     @app.delete("/api/trajectories/{trajectory_id}")
     def delete_trajectory(trajectory_id: str):
@@ -407,6 +486,7 @@ def create_ui_app(
                     target,
                     source_format=body.format,
                     redactor=redactor,
+                    group_name=body.group_name,
                 )
         except PermissionError as exc:
             raise HTTPException(403, f"Permission denied: {exc}") from exc
@@ -423,6 +503,7 @@ def create_ui_app(
         files: Annotated[list[UploadFile], File()],
         relative_paths: Annotated[list[str] | None, Form()] = None,
         format: Annotated[IngestFormat, Form()] = "auto",
+        group_name: Annotated[str | None, Form()] = None,
         redact_patterns: Annotated[list[str] | None, Form()] = None,
         use_default_redaction: Annotated[bool, Form()] = True,
     ):
@@ -502,6 +583,7 @@ def create_ui_app(
                             source_prefix="upload",
                             source_label=source_label,
                             skipped_files=skipped_files,
+                            group_name=group_name,
                         )
                 except sqlite3.IntegrityError as exc:
                     raise HTTPException(409, str(exc)) from exc

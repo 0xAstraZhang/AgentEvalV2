@@ -8,6 +8,7 @@ import type {
   CalibrationInput,
   EditAnnotation,
   Grade,
+  GroupsResponse,
   IngestPathInput,
   IngestResponse,
   IngestUploadInput,
@@ -59,6 +60,27 @@ export const api = {
     request<{ status: 'ok'; store_dir: string }>('/api/health', { signal }),
   trajectories: (filters: TrajectoryFilters = {}, signal?: AbortSignal) =>
     request<TrajectoriesResponse>(url('/api/trajectories', filters), { signal }),
+  groups: (include_subagents = false, signal?: AbortSignal) =>
+    request<GroupsResponse>(url('/api/groups', { include_subagents }), { signal }),
+  assignGroup: (trajectoryIds: string[], groupName: string | null, includeChildren = true) =>
+    write<{ updated: string[]; count: number; group_name: string | null }>(
+      'POST',
+      '/api/trajectories/group',
+      {
+        trajectory_ids: trajectoryIds,
+        group_name: groupName,
+        include_children: includeChildren,
+      },
+    ),
+  renameGroup: (oldName: string, newName: string) =>
+    write<{ old_name: string; new_name: string; updated: number }>('POST', '/api/groups/rename', {
+      old_name: oldName,
+      new_name: newName,
+    }),
+  deleteGroup: (groupName: string) =>
+    write<{ group_name: string; deleted: string[]; count: number }>('POST', '/api/groups/delete', {
+      group_name: groupName,
+    }),
   deleteTrajectory: (trajectoryId: string) =>
     write<{ deleted: string }>('DELETE', trajPath(trajectoryId)),
   batchDeleteTrajectories: (trajectoryIds: string[]) =>
@@ -106,6 +128,7 @@ export const api = {
       form.append('relative_paths', item.relativePath)
     }
     if (input.format) form.append('format', input.format)
+    if (input.group_name) form.append('group_name', input.group_name)
     if (input.use_default_redaction !== undefined) {
       form.append('use_default_redaction', String(input.use_default_redaction))
     }

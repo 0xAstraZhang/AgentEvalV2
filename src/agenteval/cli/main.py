@@ -26,9 +26,9 @@ from agenteval.analytics.inspector import format_inspect_text, inspect_target
 from agenteval.analytics.stats import diff_trajectories, format_trajectory_diff_text
 from agenteval.analytics.triage import format_triage_text, triage_trajectories
 from agenteval.protocol.redaction import RedactionConfig, Redactor
-from agenteval.protocol.utp import Outcome, SpanType, canonical_json
+from agenteval.protocol.utp import Outcome, SpanType, canonical_json, normalize_group_name
 from agenteval.protocol.validation import DEFAULT_MAX_RECORD_BYTES
-from agenteval.storage import AgentEvalStore
+from agenteval.storage import AgentEvalStore, GroupExistsError
 
 
 def _effective_store_dir(store_dir: Path | None) -> Path:
@@ -141,6 +141,12 @@ def _ledger_command(fn):
     help="Input trace format.",
 )
 @click.option(
+    "--group",
+    "group_name",
+    default=None,
+    help="Optional group name to assign to all imported trajectories.",
+)
+@click.option(
     "--max-record-bytes",
     type=click.IntRange(min=1),
     default=DEFAULT_MAX_RECORD_BYTES,
@@ -155,6 +161,7 @@ def ingest(
     path: Path,
     store_dir: Path | None,
     source_format: str,
+    group_name: str | None,
     max_record_bytes: int,
     redact_pattern: tuple[str, ...],
     no_default_redaction: bool,
@@ -172,6 +179,7 @@ def ingest(
                 source_format=source_format,
                 redactor=redactor,
                 max_record_bytes=max_record_bytes,
+                group_name=group_name,
             )
     except (ValueError, re.error, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
@@ -181,11 +189,35 @@ def ingest(
 
 @cli.command("ls")
 @click.option("--outcome", type=click.Choice(list(Outcome)))
+@click.option("--group", "group_name", default=None, help="Filter by exact group name.")
+@click.option("--ungrouped", is_flag=True, help="Show only trajectories without a group.")
+@click.option(
+    "--include-subagents/--exclude-subagents",
+    default=True,
+    show_default=True,
+    help="Include linked child subagent trajectories.",
+)
 @click.option("--limit", type=click.IntRange(min=1), default=50, show_default=True)
 @_ledger_command
-def list_command(store: AgentEvalStore, outcome: str | None, limit: int, as_json: bool) -> None:
+def list_command(
+    store: AgentEvalStore,
+    outcome: str | None,
+    group_name: str | None,
+    ungrouped: bool,
+    include_subagents: bool,
+    limit: int,
+    as_json: bool,
+) -> None:
     """List trajectories stored in the local ledger."""
-    rows = store.list_trajectories(outcome=outcome, limit=limit)
+    if group_name is not None and ungrouped:
+        raise click.UsageError("Cannot combine --group and --ungrouped")
+    rows = store.list_trajectories(
+        outcome=outcome,
+        group_name=group_name,
+        ungrouped_only=ungrouped,
+        include_subagents=include_subagents,
+        limit=limit,
+    )
     if as_json:
         click.echo(canonical_json(rows))
         return
@@ -194,13 +226,154 @@ def list_command(store: AgentEvalStore, outcome: str | None, limit: int, as_json
         return
     for r in rows:
         partial = " PARTIAL" if r["partial"] else ""
+        group = f" [{r['group_name']}]" if r.get("group_name") else ""
         label = r["title"] or r["task_id"] or ""
         ms = f"{r['duration_ms']:g}ms" if r["duration_ms"] is not None else "-"
         click.echo(
-            f"{r['trajectory_id']}  {r['outcome']}{partial}  "
+            f"{r['trajectory_id']}  {r['outcome']}{partial}{group}  "
             f"{r['turn_count']}t/{r['span_count']}s  {ms}"
             + (f"  {label}" if label else "")
         )
+
+
+@cli.command("groups")
+@click.option(
+    "--include-subagents",
+    is_flag=True,
+    default=False,
+    help="Include linked child subagent trajectories in group totals.",
+)
+@_ledger_command
+def groups_command(store: AgentEvalStore, include_subagents: bool, as_json: bool) -> None:
+    """List trajectory groups and outcome counts."""
+    summary = store.list_groups(include_subagents=include_subagents)
+    if as_json:
+        click.echo(canonical_json(summary))
+        return
+    rows = summary["groups"]
+    ungrouped = summary["ungrouped"]
+    if not rows and ungrouped["total"] == 0:
+        click.echo("(no trajectories)")
+        return
+    for g in rows:
+        subs = f" (+{g['subagent_count']} subagents)" if g["subagent_count"] and not include_subagents else ""
+        click.echo(
+            f"{g['group_name']}  total={g['total']}{subs}  "
+            f"PASS={g['passed']} FAIL={g['failed']} TIMEOUT={g['timeout']} "
+            f"ERROR={g['error']} UNSCORED={g['unscored']}"
+        )
+    if ungrouped["total"] or ungrouped["subagent_count"]:
+        subs = (
+            f" (+{ungrouped['subagent_count']} subagents)"
+            if ungrouped["subagent_count"] and not include_subagents
+            else ""
+        )
+        click.echo(
+            f"(ungrouped)  total={ungrouped['total']}{subs}  "
+            f"PASS={ungrouped['passed']} FAIL={ungrouped['failed']} "
+            f"TIMEOUT={ungrouped['timeout']} ERROR={ungrouped['error']} "
+            f"UNSCORED={ungrouped['unscored']}"
+        )
+
+
+@cli.group("group")
+def group_cli() -> None:
+    """Manage trajectory groups (assign, clear, rename, rm)."""
+
+
+@group_cli.command("assign")
+@click.argument("group_name")
+@click.argument("trajectory_ids", nargs=-1, required=True)
+@click.option(
+    "--no-children",
+    is_flag=True,
+    help="Do not automatically move linked child subagent trajectories.",
+)
+@_ledger_command
+def group_assign(
+    store: AgentEvalStore,
+    group_name: str,
+    trajectory_ids: tuple[str, ...],
+    no_children: bool,
+    as_json: bool,
+) -> None:
+    """Assign trajectories to a group."""
+    normalized = normalize_group_name(group_name)
+    if normalized is None:
+        raise ValueError("Group name must be non-empty")
+    updated = store.set_trajectories_group(
+        trajectory_ids, normalized, include_children=not no_children
+    )
+    if not updated:
+        raise KeyError(trajectory_ids[0])
+    if as_json:
+        click.echo(canonical_json({"group_name": normalized, "updated": updated, "count": len(updated)}))
+    else:
+        click.echo(f"Assigned {len(updated)} trajectory(s) to {normalized}")
+
+
+@group_cli.command("clear")
+@click.argument("trajectory_ids", nargs=-1, required=True)
+@click.option(
+    "--no-children",
+    is_flag=True,
+    help="Do not automatically ungroup linked child subagent trajectories.",
+)
+@_ledger_command
+def group_clear(
+    store: AgentEvalStore,
+    trajectory_ids: tuple[str, ...],
+    no_children: bool,
+    as_json: bool,
+) -> None:
+    """Remove trajectories from their group (set to ungrouped)."""
+    updated = store.set_trajectories_group(trajectory_ids, None, include_children=not no_children)
+    if not updated:
+        raise KeyError(trajectory_ids[0])
+    if as_json:
+        click.echo(canonical_json({"group_name": None, "updated": updated, "count": len(updated)}))
+    else:
+        click.echo(f"Ungrouped {len(updated)} trajectory(s)")
+
+
+@group_cli.command("rename")
+@click.argument("old_name")
+@click.argument("new_name")
+@_ledger_command
+def group_rename(store: AgentEvalStore, old_name: str, new_name: str, as_json: bool) -> None:
+    """Rename an existing group."""
+    try:
+        updated = store.rename_group(old_name, new_name)
+    except GroupExistsError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        click.echo(
+            canonical_json(
+                {
+                    "old_name": normalize_group_name(old_name),
+                    "new_name": normalize_group_name(new_name),
+                    "updated": updated,
+                }
+            )
+        )
+    else:
+        click.echo(f"Renamed group {old_name!r} -> {new_name!r} ({updated} trajectory(s))")
+
+
+@group_cli.command("rm")
+@click.argument("group_name")
+@_ledger_command
+def group_rm(store: AgentEvalStore, group_name: str, as_json: bool) -> None:
+    """Delete an entire group and all of its trajectories."""
+    deleted = store.delete_group(group_name)
+    if as_json:
+        click.echo(
+            canonical_json(
+                {"group_name": normalize_group_name(group_name), "deleted": deleted, "count": len(deleted)}
+            )
+        )
+    else:
+        click.echo(f"Deleted group {group_name!r} ({len(deleted)} trajectory(s))")
 
 
 @cli.command("rm")

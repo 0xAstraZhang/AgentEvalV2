@@ -16,6 +16,7 @@ import pytest
 from click.testing import CliRunner
 from pydantic import ValidationError
 
+from agenteval._config import default_store_dir
 from agenteval.cli.main import cli
 from agenteval.graders.llm_judge import load_rubric
 from agenteval.protocol import GradeRecord, SpanRecord, SpanType
@@ -38,6 +39,7 @@ with pytest.MonkeyPatch.context() as imports:
 
 
 def test_registry_rubric_and_listing(capsys):
+    assert runner.DEFAULT_STORE_DIR == default_store_dir()
     validate_registry(ALL_TASKS, strict_quotas=True)
     ids = [task.id for task in ALL_TASKS]
     assert len(ids) == len(set(ids)) == len(TASKS_BY_ID) == 50
@@ -472,7 +474,7 @@ def run_virgo(tmp_path, monkeypatch):
         pytest.skip(f"Missing sibling Virgo interpreter: {_VIRGO_PYTHON}")
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
-    def run(tasks, *, script=_FAUX, model="faux/bench"):
+    def run(tasks, *, script=_FAUX, model="faux/bench", group_name=None, no_group=False):
         summary = runner.run_tasks(
             tasks,
             virgo_base_cmd=[str(_VIRGO_PYTHON), "-c", script],
@@ -480,6 +482,8 @@ def run_virgo(tmp_path, monkeypatch):
             model=model,
             workers=2,
             run_tag="offline",
+            group_name=group_name,
+            no_group=no_group,
             out_dir=tmp_path / "run",
             store_dir=tmp_path / "store",
         )
@@ -505,6 +509,7 @@ def test_faux_virgo_single_and_resumed_sessions(run_virgo, tmp_path):
         for task, tid in zip((single, multi), ids, strict=True):
             trajectory = store.get_trajectory(tid)
             assert trajectory["outcome"] == "PASS"
+            assert trajectory["group_name"] == "virgo-50/offline"
             assert json.loads(trajectory["metadata_json"])["step_returncodes"] == [0] * len(
                 task.steps
             )
@@ -526,6 +531,13 @@ def test_faux_virgo_single_and_resumed_sessions(run_virgo, tmp_path):
         result = CliRunner().invoke(cli, [*command, "--store-dir", str(store_path)])
         assert result.exit_code == 0, result.output
         assert ids[1] in result.output
+
+    # Verify --no-group leaves trajectories ungrouped and explicit group overrides default.
+    [ungrouped_row] = run_virgo([replace(single, id="ungrouped-case")], no_group=True)
+    [custom_row] = run_virgo([replace(single, id="custom-case")], group_name="custom/batch")
+    with AgentEvalStore(store_path) as store:
+        assert store.get_trajectory(ungrouped_row["trajectory_id"])["group_name"] is None
+        assert store.get_trajectory(custom_row["trajectory_id"])["group_name"] == "custom/batch"
 
 
 def test_offline_provider_body_import(run_virgo, tmp_path):

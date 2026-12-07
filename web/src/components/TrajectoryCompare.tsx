@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-react'
 import { api } from '../api/client'
-import type { Annotation, Span, TrajectoryItem, Waterfall } from '../api/types'
+import type { Annotation, GroupSummary, Span, TrajectoryFilters, TrajectoryItem, Waterfall } from '../api/types'
 import {
   Field,
   fmtCompactNum,
@@ -34,6 +34,20 @@ import TrajectoryStream from './TrajectoryStream'
 import { buildTrajectoryModel, type TrajectoryItem as StreamItem } from './trajectoryModel'
 
 type Side = 'left' | 'right'
+type GroupScope = '__all__' | '__ungrouped__' | string
+
+const ALL_GROUPS = '__all__'
+const UNGROUPED = '__ungrouped__'
+
+function scopeToFilter(scope: GroupScope): Pick<TrajectoryFilters, 'group_name' | 'ungrouped'> {
+  if (scope === ALL_GROUPS) return {}
+  if (scope === UNGROUPED) return { ungrouped: true }
+  return { group_name: scope }
+}
+
+function groupOptionLabel(group: GroupSummary): string {
+  return `${group.group_name} (${group.total})`
+}
 
 interface ActiveInspection {
   side: Side
@@ -86,14 +100,14 @@ function signedPpDelta(a: number | null, b: number | null): { text: string; tone
 }
 
 export default function TrajectoryCompare({
-  trajectories,
+  revision,
   leftId,
   rightId,
   onChange,
   openReader,
   onMutation,
 }: {
-  trajectories: TrajectoryItem[]
+  revision: number
   leftId: string
   rightId: string
   onChange: (changes: Record<string, string | null>) => void
@@ -102,9 +116,48 @@ export default function TrajectoryCompare({
 }) {
   const { m } = useI18n()
   const [view, setView] = useState<'trajectory' | 'conversation'>('trajectory')
+  const [leftGroup, setLeftGroup] = useState<GroupScope>(ALL_GROUPS)
+  const [rightGroup, setRightGroup] = useState<GroupScope>(ALL_GROUPS)
+  const [includeSubagents, setIncludeSubagents] = useState(false)
   const [inspected, setInspected] = useState<ActiveInspection | null>(null)
   const [draft, setDraft] = useState<{ trajectoryId: string; draft: NoteDraft } | null>(null)
   const [notesById, setNotesById] = useState<Record<string, Annotation[]>>({})
+
+  const groupsRes = useLoad(`compare-groups:${revision}:${includeSubagents}`, sig =>
+    api.groups(includeSubagents, sig),
+  )
+  const leftListRes = useLoad(`compare-list:L:${leftGroup}:${includeSubagents}:${revision}`, sig =>
+    api.trajectories(
+      {
+        ...scopeToFilter(leftGroup),
+        include_subagents: includeSubagents,
+        limit: 500,
+        sort_by: 'started_at',
+        sort_dir: 'desc',
+      },
+      sig,
+    ),
+  )
+  const rightListRes = useLoad(
+    `compare-list:R:${rightGroup}:${includeSubagents}:${revision}`,
+    sig =>
+      api.trajectories(
+        {
+          ...scopeToFilter(rightGroup),
+          include_subagents: includeSubagents,
+          limit: 500,
+          sort_by: 'started_at',
+          sort_dir: 'desc',
+        },
+        sig,
+      ),
+  )
+
+  const groups = groupsRes.data?.groups ?? []
+  const ungroupedTotal = groupsRes.data?.ungrouped.total ?? 0
+  const totalAll = groupsRes.data?.total_all ?? 0
+  const leftItems = leftListRes.data?.items ?? []
+  const rightItems = rightListRes.data?.items ?? []
 
   const paired = Boolean(leftId && rightId && leftId !== rightId)
   const leftRes = useLoad(leftId || null, sig => api.waterfall(leftId, sig))
@@ -116,6 +169,13 @@ export default function TrajectoryCompare({
 
   const leftData = leftRes.data
   const rightData = rightRes.data
+
+  const leftTaskId =
+    leftData?.trajectory.task_id ?? leftItems.find(t => t.trajectory_id === leftId)?.task_id ?? null
+  const matchedRight = useMemo(() => {
+    if (!leftTaskId) return null
+    return rightItems.find(t => t.task_id === leftTaskId && t.trajectory_id !== leftId) ?? null
+  }, [leftTaskId, leftId, rightItems])
 
   const leftNotes = notesById[leftId] ?? leftData?.annotations ?? []
   const rightNotes = notesById[rightId] ?? rightData?.annotations ?? []
@@ -131,23 +191,62 @@ export default function TrajectoryCompare({
     onMutation()
   }
 
+  function renderGroupOptions() {
+    return (
+      <>
+        <option value={ALL_GROUPS}>
+          {m.compare.allGroups}
+          {groupsRes.data ? ` (${totalAll})` : ''}
+        </option>
+        {ungroupedTotal > 0 && (
+          <option value={UNGROUPED}>
+            {m.compare.ungrouped} ({ungroupedTotal})
+          </option>
+        )}
+        {groups.map(
+          g =>
+            g.group_name && (
+              <option key={g.group_name} value={g.group_name}>
+                {groupOptionLabel(g)}
+              </option>
+            ),
+        )}
+      </>
+    )
+  }
+
+  const leftHasActive = !leftId || leftItems.some(t => t.trajectory_id === leftId)
+  const rightHasActive = !rightId || rightItems.some(t => t.trajectory_id === rightId)
+
   return (
     <>
       <section className="sheet compare-bar compare-bar-enhanced" aria-label={m.compare.selectionAria}>
-        <Field label={m.compare.trajectoryA}>
-          <select
-            aria-label={m.compare.trajectoryA}
-            value={leftId}
-            onChange={e => onChange({ left: e.target.value })}
-          >
-            {!leftId && <option value="">{m.compare.selectTrajectory}</option>}
-            {trajectories.map(t => (
-              <option key={t.trajectory_id} value={t.trajectory_id}>
-                {optionLabel(t)}
-              </option>
-            ))}
-          </select>
-        </Field>
+        <div className="compare-side-picker">
+          <Field label={m.compare.groupA}>
+            <select
+              aria-label={m.compare.groupA}
+              value={leftGroup}
+              onChange={e => setLeftGroup(e.target.value)}
+            >
+              {renderGroupOptions()}
+            </select>
+          </Field>
+          <Field label={m.compare.trajectoryA}>
+            <select
+              aria-label={m.compare.trajectoryA}
+              value={leftId}
+              onChange={e => onChange({ left: e.target.value })}
+            >
+              {!leftId && <option value="">{m.compare.selectTrajectory}</option>}
+              {leftId && !leftHasActive && <option value={leftId}>{leftId}</option>}
+              {leftItems.map(t => (
+                <option key={t.trajectory_id} value={t.trajectory_id}>
+                  {optionLabel(t)}
+                </option>
+              ))}
+            </select>
+          </Field>
+        </div>
 
         <button
           type="button"
@@ -155,25 +254,54 @@ export default function TrajectoryCompare({
           title={m.compare.swapAria}
           aria-label={m.compare.swapAria}
           disabled={!paired}
-          onClick={() => onChange({ left: rightId, right: leftId })}
+          onClick={() => {
+            setLeftGroup(rightGroup)
+            setRightGroup(leftGroup)
+            onChange({ left: rightId, right: leftId })
+          }}
         >
           <ArrowLeftRight size={15} />
         </button>
 
-        <Field label={m.compare.trajectoryB}>
-          <select
-            aria-label={m.compare.trajectoryB}
-            value={rightId}
-            onChange={e => onChange({ right: e.target.value })}
-          >
-            {!rightId && <option value="">{m.compare.selectTrajectory}</option>}
-            {trajectories.map(t => (
-              <option key={t.trajectory_id} value={t.trajectory_id}>
-                {optionLabel(t)}
-              </option>
-            ))}
-          </select>
-        </Field>
+        <div className="compare-side-picker">
+          <Field label={m.compare.groupB}>
+            <select
+              aria-label={m.compare.groupB}
+              value={rightGroup}
+              onChange={e => setRightGroup(e.target.value)}
+            >
+              {renderGroupOptions()}
+            </select>
+          </Field>
+          <div className="field">
+            <span>{m.compare.trajectoryB}</span>
+            <div className="compare-traj-row">
+              <select
+                aria-label={m.compare.trajectoryB}
+                value={rightId}
+                onChange={e => onChange({ right: e.target.value })}
+              >
+                {!rightId && <option value="">{m.compare.selectTrajectory}</option>}
+                {rightId && !rightHasActive && <option value={rightId}>{rightId}</option>}
+                {rightItems.map(t => (
+                  <option key={t.trajectory_id} value={t.trajectory_id}>
+                    {optionLabel(t)}
+                  </option>
+                ))}
+              </select>
+              {matchedRight && matchedRight.trajectory_id !== rightId && leftTaskId && (
+                <button
+                  type="button"
+                  className="compact"
+                  title={m.compare.matchTaskTitle(leftTaskId)}
+                  onClick={() => onChange({ right: matchedRight.trajectory_id })}
+                >
+                  {m.compare.matchTask}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
 
         <div className="compare-mode-control">
           <div className="segmented" role="group" aria-label={m.trajectory.viewModeAria}>
@@ -192,6 +320,14 @@ export default function TrajectoryCompare({
               {m.trajectory.tabConversation}
             </button>
           </div>
+          <label className="subagent-toggle">
+            <input
+              type="checkbox"
+              checked={includeSubagents}
+              onChange={e => setIncludeSubagents(e.target.checked)}
+            />
+            <span>{m.compare.showSubagents}</span>
+          </label>
         </div>
       </section>
 
@@ -516,6 +652,7 @@ function ComparePane({
         <div className="compare-pane-facts">
           <OutcomeBadge value={t.outcome} />
           {t.partial && <span className="partial-flag">{m.common.partial}</span>}
+          {t.group_name && <span className="traj-meta-tag">{t.group_name}</span>}
           <span className="mono muted">{trajectoryId}</span>
           <span>
             <Layers3 size={13} className="muted" />

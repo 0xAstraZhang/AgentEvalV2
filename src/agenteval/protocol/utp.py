@@ -9,9 +9,27 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
 _ID = r"[A-Za-z0-9._-]+"
+_GROUP_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+MAX_GROUP_NAME_LENGTH = 128
+
+
+def normalize_group_name(value: str | None) -> str | None:
+    """Validate and trim a trajectory group name; empty strings normalize to None."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Group name must be a string")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_GROUP_NAME_LENGTH:
+        raise ValueError(f"Group name exceeds maximum length ({MAX_GROUP_NAME_LENGTH})")
+    if _GROUP_CONTROL.search(cleaned):
+        raise ValueError("Group name cannot contain control characters")
+    return cleaned
 _URI = re.compile(
     rf"eval://(?P<trajectory_id>{_ID})"
     rf"(?:/turn/(?P<turn_idx>[0-9]+)(?:/span/(?P<span_id>{_ID}))?)?"
@@ -186,6 +204,7 @@ class TrajectoryStartRecord(_Record):
     record_type: Literal["trajectory_start"] = "trajectory_start"
     trajectory_id: TraceId
     title: str | None = None
+    group_name: str | None = None
     task_id: str | None = None
     task_digest: str | None = None
     source_format: str | None = None
@@ -193,6 +212,11 @@ class TrajectoryStartRecord(_Record):
     started_at: str | None = None
     input_payload: Any = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("group_name")
+    @classmethod
+    def _validate_group_name(cls, value: str | None) -> str | None:
+        return normalize_group_name(value)
 
 
 class BlobRecord(_Record):

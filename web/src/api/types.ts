@@ -10,6 +10,24 @@ export type Outcome = typeof outcomes[number]
 export type SpanKind = 'llm_call' | 'tool_call' | 'retrieval' | 'subagent' | 'user_sim' | 'guardrail'
 export type Interval = [N, N]
 
+export interface GroupSummary {
+  group_name: S
+  total: number
+  passed: number
+  failed: number
+  timeout: number
+  error: number
+  unscored: number
+  subagent_count: number
+  latest_started_at: S
+}
+
+export interface GroupsResponse {
+  groups: GroupSummary[]
+  ungrouped: GroupSummary
+  total_all: number
+}
+
 export interface Facets {
   outcomes: Outcome[]
   error_signatures: string[]
@@ -17,11 +35,15 @@ export interface Facets {
   annotation_tags: string[]
   models: string[]
   source_formats: string[]
+  groups: GroupSummary[]
+  ungrouped_count: number
 }
 
 interface TrajectoryRollup {
   trajectory_id: string
   title: S
+  group_name: S
+  parent_trajectory_id?: S
   task_id: S
   task_digest: S
   source_format: S
@@ -90,6 +112,9 @@ export const sortKeys = [
 export interface TrajectoryFilters {
   outcome?: string
   partial?: boolean
+  group_name?: string
+  ungrouped?: boolean
+  include_subagents?: boolean
   rubric_dim?: string
   min_score?: number
   max_score?: number
@@ -447,6 +472,7 @@ export type IngestFormat = 'auto' | 'utp' | 'virgo'
 export interface IngestPathInput {
   path: string
   format?: IngestFormat
+  group_name?: S
   redact_patterns?: string[]
   use_default_redaction?: boolean
 }
@@ -459,6 +485,7 @@ export interface IngestUploadFile {
 export interface IngestUploadInput {
   files: IngestUploadFile[]
   format?: IngestFormat
+  group_name?: S
   redact_patterns?: string[]
   use_default_redaction?: boolean
 }

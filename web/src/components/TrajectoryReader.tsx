@@ -318,6 +318,7 @@ function Reader({
           <div className="meta-line">
             <code className="mono">{trajectoryUri}</code>
             <CopyButton value={trajectoryUri} label={m.common.copyUri} />
+            {t.group_name && <span className="traj-meta-tag">{t.group_name}</span>}
           </div>
         </div>
       </div>

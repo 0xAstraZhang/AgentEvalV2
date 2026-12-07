@@ -129,11 +129,13 @@ function filterTraceFiles(candidates: IngestUploadFile[]): {
 }
 
 export default function TraceImportModal({
+  existingGroups = [],
   onClose,
   onImported,
   onOpenTrajectory,
   onCompareTrajectories,
 }: {
+  existingGroups?: string[]
   onClose: () => void
   onImported: (result: IngestResponse) => void
   onOpenTrajectory: (trajectoryId: string) => void
@@ -146,6 +148,7 @@ export default function TraceImportModal({
   const [dragging, setDragging] = useState(false)
   const [localPath, setLocalPath] = useState('')
   const [format, setFormat] = useState<IngestFormat>('auto')
+  const [groupName, setGroupName] = useState('')
   const [useDefaultRedaction, setUseDefaultRedaction] = useState(true)
   const [customPatternsText, setCustomPatternsText] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -232,17 +235,20 @@ export default function TraceImportModal({
     setSubmitting(true)
     setError(null)
     try {
+      const resolvedGroup = groupName.trim() || null
       const response =
         mode === 'upload'
           ? await api.ingestUpload({
               files,
               format,
+              group_name: resolvedGroup,
               redact_patterns: redactPatterns,
               use_default_redaction: useDefaultRedaction,
             })
           : await api.ingestPath({
               path: localPath.trim(),
               format,
+              group_name: resolvedGroup,
               redact_patterns: redactPatterns,
               use_default_redaction: useDefaultRedaction,
             })
@@ -559,6 +565,25 @@ export default function TraceImportModal({
               <option value="virgo">{m.importModal.formatVirgo}</option>
             </select>
           </Field>
+
+          <div>
+            <Field label={m.importModal.groupLabel}>
+              <input
+                type="text"
+                list="import-existing-groups"
+                placeholder={m.importModal.groupPlaceholder}
+                value={groupName}
+                disabled={submitting}
+                onChange={e => setGroupName(e.target.value)}
+              />
+            </Field>
+            <datalist id="import-existing-groups">
+              {existingGroups.map(name => (
+                <option key={name} value={name} />
+              ))}
+            </datalist>
+            <p className="import-field-hint">{m.importModal.groupHint}</p>
+          </div>
 
           <details className="import-advanced">
             <summary>{m.importModal.advancedToggle}</summary>

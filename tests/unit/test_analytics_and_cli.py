@@ -529,3 +529,55 @@ def test_large_prompt_diff_pages_and_type_selectors(store, monkeypatch):
         inspect_target(store, uri, select=["network"]).spans[0]["fields"]["raw_error"]
         == "upstream reset"
     )
+
+
+def test_cli_groups_and_group_management(store, tmp_path):
+    trace = tmp_path / "batch.jsonl"
+    trace.write_text(
+        "\n".join(
+            [
+                json.dumps(start("p1", title="Task 1")),
+                json.dumps(end("p1", "PASS", 10)),
+                json.dumps(
+                    start("p1--sub", title="Child 1", metadata={"parent_trajectory_id": "p1"})
+                ),
+                json.dumps(end("p1--sub", "UNSCORED", 5)),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    solo = tmp_path / "solo.jsonl"
+    solo.write_text(
+        "\n".join([json.dumps(start("solo", title="Solo")), json.dumps(end("solo", "PASS", 8))])
+        + "\n",
+        encoding="utf-8",
+    )
+
+    invoke(store, "ingest", str(trace), "--group", "virgo-50/run-a")
+    invoke(store, "ingest", str(solo))
+
+    groups_data = json.loads(invoke(store, "groups", "--json"))
+    assert groups_data["total_all"] == 2
+    assert groups_data["ungrouped"]["total"] == 1
+    assert groups_data["groups"][0]["group_name"] == "virgo-50/run-a"
+    assert groups_data["groups"][0]["subagent_count"] == 1
+    assert "virgo-50/run-a" in invoke(store, "groups")
+
+    ls_group = json.loads(
+        invoke(store, "ls", "--group", "virgo-50/run-a", "--exclude-subagents", "--json")
+    )
+    assert [r["trajectory_id"] for r in ls_group] == ["p1"]
+    ls_ungrouped = json.loads(invoke(store, "ls", "--ungrouped", "--json"))
+    assert [r["trajectory_id"] for r in ls_ungrouped] == ["solo"]
+
+    # Assign, rename, clear, and delete group via CLI.
+    invoke(store, "group", "assign", "virgo-50/run-b", "solo")
+    assert store.get_trajectory("solo")["group_name"] == "virgo-50/run-b"
+    invoke(store, "group", "rename", "virgo-50/run-b", "virgo-50/run-c")
+    assert store.get_trajectory("solo")["group_name"] == "virgo-50/run-c"
+    invoke(store, "group", "clear", "solo")
+    assert store.get_trajectory("solo")["group_name"] is None
+    rm_out = json.loads(invoke(store, "group", "rm", "virgo-50/run-a", "--json"))
+    assert set(rm_out["deleted"]) == {"p1", "p1--sub"}
+    assert store.get_trajectory("solo") is not None

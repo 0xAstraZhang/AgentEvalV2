@@ -318,6 +318,14 @@ textarea {
   transition: border-color 150ms var(--ease), box-shadow 150ms var(--ease);
 }
 
+select {
+  height: 36px;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 input:not([type="checkbox"]):hover,
 select:hover,
 textarea:hover {
@@ -3898,9 +3906,129 @@ dialog::backdrop {
   align-items: end;
 }
 
+/* Group switcher strip & inline badges */
+.group-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+  background-color: var(--surface-subtle);
+}
+
+.group-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.group-pill {
+  min-height: 28px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  border: 1px solid var(--border);
+  background-color: var(--surface);
+  color: var(--ink-secondary);
+}
+
+.group-pill[aria-pressed='true'] {
+  background-color: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.group-pill-count {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.group-pill[aria-pressed='true'] .group-pill-count {
+  color: var(--accent);
+}
+
+.group-pill-pass {
+  font-size: 0.75rem;
+  color: var(--pass-ink);
+}
+
+.group-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.group-badge-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 20px;
+  padding: 0 7px;
+  border-radius: 4px;
+  border: 1px solid var(--accent-border);
+  background-color: var(--accent-soft);
+  color: var(--accent);
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+
+.group-badge-btn:hover:not(:disabled) {
+  background-color: #dbeafe;
+  border-color: var(--accent);
+}
+
+.subagent-meta-tag {
+  border-color: var(--violet-border);
+  background-color: var(--violet-bg);
+  color: var(--violet-ink);
+}
+
+.subagent-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+  cursor: pointer;
+  user-select: none;
+  padding: 0 4px;
+}
+
+.compare-side-picker {
+  display: grid;
+  grid-template-columns: minmax(145px, 0.42fr) minmax(0, 1fr);
+  gap: 8px;
+  align-items: end;
+  min-width: 0;
+}
+
+.compare-side-picker select {
+  width: 100%;
+  min-width: 0;
+}
+
+.compare-traj-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.compare-traj-row select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 .compare-mode-control {
   display: flex;
+  flex-direction: column;
   align-items: flex-end;
+  gap: 6px;
   padding-bottom: 1px;
 }
 
@@ -4103,6 +4231,11 @@ dialog::backdrop {
 }
 
 @media (max-width: 1280px) {
+  .compare-side-picker {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+
   .compare-metrics-strip {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }

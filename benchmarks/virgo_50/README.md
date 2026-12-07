@@ -35,20 +35,20 @@ uv run --no-sync pytest -q tests/unit/test_virgo_50_benchmark.py
 
 ## Inspect a run
 
-The runner writes `runs/<run-tag>/summary.json` and `report.md` under this benchmark directory. The report lists the failed checks and inspection command for each task. Distinct run tags retain separate trajectories in the ledger.
+By default, trajectories are written directly to AgentEval's global ledger (`~/.agenteval`, or `$AGENTEVAL_STORE_DIR`) under the group `virgo-50/<run-tag>` (override with `--group NAME` or `--no-group`, or isolate storage with `--store-dir PATH`). The runner also writes `runs/<run-tag>/summary.json` and `report.md` under this benchmark directory. Distinct run tags retain separate trajectories in the ledger.
 
 ```sh
-store=benchmarks/virgo_50/.store
 task=ctx-01-multi-turn-session-resume
-uv run agenteval ui --store-dir benchmarks/virgo_50/.store
-uv run agenteval ls --store-dir "$store"
-uv run agenteval triage --failures --store-dir "$store"
-uv run agenteval inspect "eval://baseline__${task}" --store-dir "$store"
-uv run agenteval diff "baseline__${task}" "candidate__${task}" --store-dir "$store"
+agenteval                                      # open Workbench directly on ~/.agenteval
+agenteval groups                               # list groups and pass counts
+agenteval ls --group virgo-50/baseline         # list trajectories in one group
+agenteval triage --failures
+agenteval inspect "eval://baseline__${task}"
+agenteval diff "baseline__${task}" "candidate__${task}"
 ```
 
 An optional model-backed judge adds four qualitative dimensions to a saved trajectory.
 
 ```sh
-uv run agenteval judge "baseline__${task}" --rubric benchmarks/virgo_50/rubric.yaml --store-dir "$store"
+agenteval judge "baseline__${task}" --rubric benchmarks/virgo_50/rubric.yaml
 ```

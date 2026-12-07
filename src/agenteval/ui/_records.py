@@ -111,7 +111,7 @@ def judge_references(grades):
     return references
 
 
-def facets(store):
+def facets(store, *, include_subagents: bool = False):
     def distinct(select):
         return [
             r[0]
@@ -120,6 +120,7 @@ def facets(store):
             )
         ]
 
+    group_info = store.list_groups(include_subagents=include_subagents)
     return dict(
         outcomes=distinct("SELECT outcome value FROM trajectories"),
         error_signatures=distinct("SELECT error_signature value FROM spans"),
@@ -129,13 +130,16 @@ def facets(store):
         annotation_tags=distinct("SELECT value FROM annotations, json_each(tags_json)"),
         models=distinct("SELECT model value FROM spans"),
         source_formats=distinct("SELECT source_format value FROM trajectories"),
+        groups=group_info["groups"],
+        ungrouped_count=group_info["ungrouped"]["total"],
     )
 
 
-_ROLLUPS = """trajectory_id,title,task_id,task_digest,source_format,sut_name,created_at,
+_ROLLUPS = """trajectory_id,title,group_name,task_id,task_digest,source_format,sut_name,created_at,
     started_at,ended_at,outcome,partial,duration_ms,span_count,turn_count,llm_call_count,
     tool_call_count,tool_error_count,llm_error_count,total_input_tokens,total_cached_input_tokens,
-    total_output_tokens,total_reasoning_tokens,total_cost_usd,has_missing_tokens"""
+    total_output_tokens,total_reasoning_tokens,total_cost_usd,has_missing_tokens,
+    json_extract(metadata_json, '$.parent_trajectory_id') AS parent_trajectory_id"""
 
 
 def trajectory_items(store):
@@ -191,6 +195,14 @@ def trajectory_items(store):
 
 
 def matches(item, filters, outcomes, hits, needle):
+    if not filters.include_subagents and item.get("parent_trajectory_id") is not None:
+        return False
+    if filters.ungrouped is True:
+        if item.get("group_name") is not None:
+            return False
+    elif filters.group_name is not None:
+        if item.get("group_name") != filters.group_name:
+            return False
     if outcomes is not None and item["outcome"] not in outcomes:
         return False
     if filters.partial is not None and filters.partial != item["partial"]:
@@ -198,7 +210,14 @@ def matches(item, filters, outcomes, hits, needle):
     if needle is not None:
         in_fts = hits is not None and item["trajectory_id"] in hits
         haystack = " ".join(
-            part for part in (item["trajectory_id"], item["title"], item["task_id"]) if part
+            part
+            for part in (
+                item["trajectory_id"],
+                item["title"],
+                item["task_id"],
+                item.get("group_name"),
+            )
+            if part
         ).lower()
         if not in_fts and needle not in haystack:
             return False

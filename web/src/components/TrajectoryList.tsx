@@ -1,18 +1,27 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import {
   ArrowDown,
   ArrowLeftRight,
   ArrowUp,
   ChevronLeft,
   ChevronRight,
+  FolderOpen,
+  FolderPlus,
   MessageSquare,
+  Pencil,
   Search,
   SlidersHorizontal,
   Trash2,
   X,
 } from 'lucide-react'
 import { api } from '../api/client'
-import { outcomes, sortKeys, type Facets, type TrajectoryFilters } from '../api/types'
+import {
+  outcomes,
+  sortKeys,
+  type Facets,
+  type GroupSummary,
+  type TrajectoryFilters,
+} from '../api/types'
 import {
   errorText,
   Field,
@@ -46,6 +55,7 @@ export default function TrajectoryList({
   const [filters, setFilters] = useState<TrajectoryFilters>({
     sort_by: 'started_at',
     sort_dir: 'desc',
+    include_subagents: false,
   })
   const [search, setSearch] = useState('')
   const [advanced, setAdvanced] = useState(false)
@@ -54,6 +64,17 @@ export default function TrajectoryList({
   const [confirmDeleteIds, setConfirmDeleteIds] = useState<string[] | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState('')
+  const [assignOpen, setAssignOpen] = useState(false)
+  const [assignTarget, setAssignTarget] = useState('')
+  const [assignSaving, setAssignSaving] = useState(false)
+  const [assignError, setAssignError] = useState('')
+  const [renamingGroup, setRenamingGroup] = useState<string | null>(null)
+  const [renameValue, setRenameValue] = useState('')
+  const [renameSaving, setRenameSaving] = useState(false)
+  const [renameError, setRenameError] = useState('')
+  const [deletingGroup, setDeletingGroup] = useState<GroupSummary | null>(null)
+  const [deleteGroupSaving, setDeleteGroupSaving] = useState(false)
+  const [deleteGroupError, setDeleteGroupError] = useState('')
   const [offset, setOffset] = useState(0)
 
   useEffect(() => {
@@ -77,7 +98,7 @@ export default function TrajectoryList({
 
   function clear() {
     setSearch('')
-    setFilters({ sort_by: 'started_at', sort_dir: 'desc' })
+    setFilters({ sort_by: 'started_at', sort_dir: 'desc', include_subagents: false })
     setOffset(0)
   }
 
@@ -89,7 +110,14 @@ export default function TrajectoryList({
     annotation_tags: [],
     models: [],
     source_formats: [],
+    groups: [],
+    ungrouped_count: 0,
   }
+  const activeGroupSummary = filters.group_name
+    ? facets.groups.find(g => g.group_name === filters.group_name) ?? null
+    : null
+  const showGroupStrip =
+    facets.groups.length > 0 || Boolean(filters.group_name) || Boolean(filters.ungrouped)
   const ids = data?.items.map(t => t.trajectory_id) ?? []
   const allSelected = ids.length > 0 && ids.every(id => selected.includes(id))
   const chosen = filters.outcome?.split(',') ?? []
@@ -120,6 +148,69 @@ export default function TrajectoryList({
     }
   }
 
+  async function executeAssignGroup(targetName: string | null) {
+    if (!selected.length || assignSaving) return
+    setAssignSaving(true)
+    setAssignError('')
+    try {
+      await api.assignGroup(selected, targetName)
+      setAssignOpen(false)
+      setAssignTarget('')
+      setSelected([])
+      onMutated()
+    } catch (e) {
+      setAssignError(errorText(e))
+    } finally {
+      setAssignSaving(false)
+    }
+  }
+
+  function handleAssignSubmit(e: FormEvent) {
+    e.preventDefault()
+    void executeAssignGroup(assignTarget.trim() || null)
+  }
+
+  async function handleRenameSubmit(e: FormEvent) {
+    e.preventDefault()
+    if (!renamingGroup || renameSaving) return
+    const nextName = renameValue.trim()
+    if (!nextName) return
+    setRenameSaving(true)
+    setRenameError('')
+    try {
+      const res = await api.renameGroup(renamingGroup, nextName)
+      if (filters.group_name === renamingGroup) {
+        change({ group_name: res.new_name, ungrouped: undefined })
+      }
+      setRenamingGroup(null)
+      onMutated()
+    } catch (e) {
+      setRenameError(errorText(e))
+    } finally {
+      setRenameSaving(false)
+    }
+  }
+
+  async function executeDeleteGroup() {
+    if (!deletingGroup?.group_name || deleteGroupSaving) return
+    setDeleteGroupSaving(true)
+    setDeleteGroupError('')
+    try {
+      const res = await api.deleteGroup(deletingGroup.group_name)
+      const deletedSet = new Set(res.deleted)
+      setSelected(old => old.filter(id => !deletedSet.has(id)))
+      if (filters.group_name === deletingGroup.group_name) {
+        change({ group_name: undefined, ungrouped: undefined })
+      }
+      setDeletingGroup(null)
+      onMutated()
+    } catch (e) {
+      setDeleteGroupError(errorText(e))
+    } finally {
+      setDeleteGroupSaving(false)
+    }
+  }
+
   const advancedCount = (
     [
       'partial',
@@ -137,7 +228,11 @@ export default function TrajectoryList({
 
   const hasAnyFilter =
     Boolean(search.trim()) ||
-    Object.entries(filters).some(([k, v]) => v !== undefined && !k.startsWith('sort_'))
+    Object.entries(filters).some(([k, v]) => {
+      if (k.startsWith('sort_')) return false
+      if (k === 'include_subagents') return v === true
+      return v !== undefined
+    })
 
   return (
     <>
@@ -156,6 +251,88 @@ export default function TrajectoryList({
             </button>
           )}
         </div>
+
+        {showGroupStrip && (
+          <div className="group-strip">
+            <div className="group-pills" role="group" aria-label={m.explorer.groupsAria}>
+              <button
+                type="button"
+                className="group-pill"
+                aria-pressed={!filters.group_name && !filters.ungrouped}
+                onClick={() => change({ group_name: undefined, ungrouped: undefined })}
+              >
+                <span>{m.explorer.allGroups}</span>
+                {data && <span className="group-pill-count tabular">{data.total_all}</span>}
+              </button>
+              {(facets.ungrouped_count > 0 || filters.ungrouped) && (
+                <button
+                  type="button"
+                  className="group-pill"
+                  aria-pressed={Boolean(filters.ungrouped)}
+                  onClick={() => change({ group_name: undefined, ungrouped: true })}
+                >
+                  <span>{m.explorer.ungrouped}</span>
+                  <span className="group-pill-count tabular">{facets.ungrouped_count}</span>
+                </button>
+              )}
+              {facets.groups.map(g => {
+                if (!g.group_name) return null
+                const scored = g.passed + g.failed + g.timeout + g.error
+                return (
+                  <button
+                    key={g.group_name}
+                    type="button"
+                    className="group-pill"
+                    aria-pressed={filters.group_name === g.group_name}
+                    onClick={() => change({ group_name: g.group_name!, ungrouped: undefined })}
+                  >
+                    <FolderOpen size={13} />
+                    <span>{g.group_name}</span>
+                    <span className="group-pill-count tabular">{g.total}</span>
+                    {scored > 0 && (
+                      <span
+                        className={
+                          'tabular ' +
+                          (g.failed + g.timeout + g.error > 0 ? 'delta-negative' : 'group-pill-pass')
+                        }
+                      >
+                        {m.explorer.passSummary(g.passed, g.total)}
+                      </span>
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+
+            {activeGroupSummary?.group_name && (
+              <div className="group-actions">
+                <button
+                  type="button"
+                  className="compact quiet"
+                  onClick={() => {
+                    setRenameError('')
+                    setRenamingGroup(activeGroupSummary.group_name!)
+                    setRenameValue(activeGroupSummary.group_name!)
+                  }}
+                >
+                  <Pencil size={13} />
+                  {m.explorer.renameGroup}
+                </button>
+                <button
+                  type="button"
+                  className="compact quiet danger"
+                  onClick={() => {
+                    setDeleteGroupError('')
+                    setDeletingGroup(activeGroupSummary)
+                  }}
+                >
+                  <Trash2 size={13} />
+                  {m.explorer.deleteGroup}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="toolbar-stack">
           <div className="toolbar-row">
@@ -201,6 +378,15 @@ export default function TrajectoryList({
               <SlidersHorizontal size={14} />
               {m.explorer.filtersButton(advancedCount)}
             </button>
+
+            <label className="subagent-toggle">
+              <input
+                type="checkbox"
+                checked={Boolean(filters.include_subagents)}
+                onChange={e => change({ include_subagents: e.target.checked })}
+              />
+              <span>{m.explorer.showSubagents}</span>
+            </label>
 
             <div className="sort-group">
               <select
@@ -301,6 +487,28 @@ export default function TrajectoryList({
                           </button>
                           <span className="sub-cell traj-sub-meta">
                             <span className="mono">{t.trajectory_id}</span>
+                            {t.group_name && (
+                              <button
+                                type="button"
+                                className="group-badge-btn"
+                                title={t.group_name}
+                                onClick={e => {
+                                  e.stopPropagation()
+                                  change({ group_name: t.group_name!, ungrouped: undefined })
+                                }}
+                              >
+                                <FolderOpen size={11} />
+                                {t.group_name}
+                              </button>
+                            )}
+                            {t.parent_trajectory_id && (
+                              <span
+                                className="traj-meta-tag subagent-meta-tag"
+                                title={t.parent_trajectory_id}
+                              >
+                                {m.explorer.subagentBadge}
+                              </span>
+                            )}
                             {t.models[0] && <span className="traj-meta-tag">{t.models[0]}</span>}
                             {t.sut_name && <span className="traj-meta-tag">{t.sut_name}</span>}
                           </span>
@@ -439,6 +647,18 @@ export default function TrajectoryList({
               {m.explorer.compareSelectedTwo}
             </button>
           )}
+          <button
+            type="button"
+            className="compact"
+            onClick={() => {
+              setAssignError('')
+              setAssignTarget(filters.group_name ?? '')
+              setAssignOpen(true)
+            }}
+          >
+            <FolderPlus size={14} />
+            {m.explorer.moveToGroup(selected.length)}
+          </button>
           <button type="button" className="compact" onClick={() => setExporting(true)}>
             {m.explorer.exportBadcasesCount(selected.length)}
           </button>
@@ -461,6 +681,146 @@ export default function TrajectoryList({
 
       {exporting && (
         <BadcaseExportModal trajectoryIds={selected} close={() => setExporting(false)} />
+      )}
+
+      {assignOpen && (
+        <Modal
+          title={m.explorer.moveToGroupTitle}
+          onClose={() => !assignSaving && setAssignOpen(false)}
+        >
+          <form className="modal-form" onSubmit={handleAssignSubmit}>
+            <Field label={m.explorer.moveToGroupLabel}>
+              <input
+                type="text"
+                list="existing-group-names"
+                placeholder={m.explorer.moveToGroupPlaceholder}
+                value={assignTarget}
+                disabled={assignSaving}
+                onChange={e => {
+                  setAssignTarget(e.target.value)
+                  setAssignError('')
+                }}
+              />
+            </Field>
+            <datalist id="existing-group-names">
+              {facets.groups.map(
+                g => g.group_name && <option key={g.group_name} value={g.group_name} />,
+              )}
+            </datalist>
+            <p className="import-field-hint">{m.explorer.moveToGroupHint}</p>
+            {assignError && (
+              <p className="error-text" role="alert">
+                {assignError}
+              </p>
+            )}
+            <div className="form-actions">
+              <button type="submit" className="primary" disabled={assignSaving}>
+                {assignSaving ? m.explorer.savingGroup : m.explorer.saveGroup}
+              </button>
+              <button
+                type="button"
+                disabled={assignSaving}
+                onClick={() => void executeAssignGroup(null)}
+              >
+                {m.explorer.setUngroupedAction}
+              </button>
+              <button
+                type="button"
+                className="quiet"
+                disabled={assignSaving}
+                onClick={() => setAssignOpen(false)}
+              >
+                {m.common.cancel}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {renamingGroup && (
+        <Modal
+          title={m.explorer.renameGroupTitle}
+          onClose={() => !renameSaving && setRenamingGroup(null)}
+        >
+          <form className="modal-form" onSubmit={handleRenameSubmit}>
+            <Field label={m.explorer.renameGroupLabel}>
+              <input
+                type="text"
+                value={renameValue}
+                disabled={renameSaving}
+                onChange={e => {
+                  setRenameValue(e.target.value)
+                  setRenameError('')
+                }}
+              />
+            </Field>
+            {renameError && (
+              <p className="error-text" role="alert">
+                {renameError}
+              </p>
+            )}
+            <div className="form-actions">
+              <button
+                type="submit"
+                className="primary"
+                disabled={renameSaving || !renameValue.trim() || renameValue.trim() === renamingGroup}
+              >
+                {renameSaving ? m.explorer.savingGroup : m.explorer.renameGroup}
+              </button>
+              <button
+                type="button"
+                className="quiet"
+                disabled={renameSaving}
+                onClick={() => setRenamingGroup(null)}
+              >
+                {m.common.cancel}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {deletingGroup?.group_name && (
+        <Modal
+          title={m.explorer.deleteGroupTitle}
+          onClose={() => !deleteGroupSaving && setDeletingGroup(null)}
+        >
+          <div className="modal-form">
+            <p>
+              {m.explorer.deleteGroupBody(
+                deletingGroup.group_name,
+                filters.include_subagents
+                  ? deletingGroup.total - deletingGroup.subagent_count
+                  : deletingGroup.total,
+                deletingGroup.subagent_count,
+              )}
+            </p>
+            {deleteGroupError && (
+              <p className="error-text" role="alert">
+                {deleteGroupError}
+              </p>
+            )}
+            <div className="form-actions">
+              <button
+                type="button"
+                className="danger"
+                disabled={deleteGroupSaving}
+                onClick={executeDeleteGroup}
+              >
+                <Trash2 size={14} />
+                {deleteGroupSaving ? m.explorer.deleting : m.explorer.deleteGroup}
+              </button>
+              <button
+                type="button"
+                className="quiet"
+                disabled={deleteGroupSaving}
+                onClick={() => setDeletingGroup(null)}
+              >
+                {m.common.cancel}
+              </button>
+            </div>
+          </div>
+        </Modal>
       )}
 
       {confirmDeleteIds && (

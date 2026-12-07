@@ -25,6 +25,7 @@ from .utp import (
     format_span_uri,
     format_trajectory_uri,
     format_turn_uri,
+    normalize_group_name,
     parse_eval_uri,
     parse_utp_record,
 )
@@ -54,6 +55,7 @@ __all__ = [
     "format_span_uri",
     "format_trajectory_uri",
     "format_turn_uri",
+    "normalize_group_name",
     "parse_eval_uri",
     "parse_utp_record",
 ]

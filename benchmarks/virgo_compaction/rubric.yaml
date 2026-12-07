@@ -1,6 +1,9 @@
 name: virgo-compaction-qualitative
 provider: openai
-model: gpt-4o-mini
+model: deepseek-flash
+base_url: https://api.deepseek.com
+api_key_env: DEEPSEEK_API_KEY
+timeout_seconds: 90.0
 pass_score: 14.0
 instructions: >
   Grade only compaction behavior, checkpoints, and post-compaction actions visible in this

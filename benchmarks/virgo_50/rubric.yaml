@@ -1,6 +1,9 @@
 name: virgo-50-qualitative
 provider: openai
-model: gpt-4o-mini
+model: deepseek-flash
+base_url: https://api.deepseek.com
+api_key_env: DEEPSEEK_API_KEY
+timeout_seconds: 90.0
 pass_score: 14.0
 instructions: >
   Grade only actions and results visible in this trajectory. Cite the span supporting
